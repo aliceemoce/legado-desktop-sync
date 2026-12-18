@@ -56,6 +56,11 @@ class CommonLruCache<K, V>(
         oldValue
     }
 
+    fun clear() = synchronized(lock) {
+        map.clear()
+        size = 0
+    }
+
     /** 返回当前 map 的只读快照副本, 遍历期间对原 cache 的增删不影响迭代。 */
     fun snapshot(): Map<K, V> = synchronized(lock) { map.toMap() }
 

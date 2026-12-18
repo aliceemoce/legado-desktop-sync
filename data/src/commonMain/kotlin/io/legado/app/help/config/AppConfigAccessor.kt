@@ -287,6 +287,18 @@ interface AppConfigAccessor {
      */
     val doublePageHorizontal: String
         get() = PreferenceProviders.get().getString(PreferKey.doublePageHorizontal, "0")
+
+    /**
+     * 屏蔽验证/登录弹窗 (默认 true: 搜索/换源/目录加载后台触发弹窗时直接快速失败)。
+     */
+    val blockVerificationPopup: Boolean
+        get() = PreferenceProviders.get().getBoolean(PreferKey.blockVerificationPopup, true)
+
+    /**
+     * 目录加载失败自动禁用源并记录 (默认 true: 自动禁用源、打分组"目录失效"并写修复日志)。
+     */
+    val autoDisableOnTocFail: Boolean
+        get() = PreferenceProviders.get().getBoolean(PreferKey.autoDisableOnTocFail, true)
 }
 
 /**

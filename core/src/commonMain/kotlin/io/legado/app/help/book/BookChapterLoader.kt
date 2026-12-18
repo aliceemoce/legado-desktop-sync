@@ -210,6 +210,17 @@ object BookChapterLoader {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
+            if (!book.isLocal && source != null) {
+                io.legado.app.help.source.TocFailureRecorder.onTocLoadFailed(
+                    source = source,
+                    bookName = book.name,
+                    bookUrl = book.bookUrl,
+                    tocUrl = book.tocUrl,
+                    stage = "BookChapterLoader",
+                    error = e,
+                    persistToDb = true,
+                )
+            }
             AppLog.put(tocFailMessage(source, e), e)
             throw e
         }

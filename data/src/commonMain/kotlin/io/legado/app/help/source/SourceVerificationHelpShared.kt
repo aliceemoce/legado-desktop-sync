@@ -79,6 +79,12 @@ object SourceVerificationHelpShared {
         check(!JsExtensionsPlatform.isMainThread()) {
             "getVerificationResult must be called on a background thread"
         }
+        if (io.legado.app.help.config.AppConfigProviders.get().blockVerificationPopup) {
+            io.legado.app.constant.AppLog.put(
+                "已屏蔽验证弹窗 [${source.getTag()}]: $title ($url)"
+            )
+            throw NoStackTraceException("已屏蔽验证弹窗: ${source.getTag()}")
+        }
         return synchronized(verificationLock) {
             clearResult(source.getKey())
 
@@ -107,6 +113,15 @@ object SourceVerificationHelpShared {
     ) {
         source ?: throw NoStackTraceException("startBrowser parameter source cannot be null")
         require(url.length < 64 * 1024) { "startBrowser parameter url too long" }
+        if (io.legado.app.help.config.AppConfigProviders.get().blockVerificationPopup) {
+            io.legado.app.constant.AppLog.put(
+                "已屏蔽浏览器验证弹窗 [${source.getTag()}]: $title ($url)"
+            )
+            if (saveResult == true) {
+                throw NoStackTraceException("已屏蔽验证弹窗: ${source.getTag()}")
+            }
+            return
+        }
         VerificationUiProviders.get()
             .startBrowser(source, url, title, saveResult, refetchAfterSuccess, asBottomSheet)
         registerWaitingThread(source.getKey())

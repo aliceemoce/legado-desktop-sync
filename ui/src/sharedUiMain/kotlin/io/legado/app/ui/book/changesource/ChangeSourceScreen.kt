@@ -679,6 +679,7 @@ fun ChangeSourceScreen(
     onSearchGroupChange: (String) -> Unit,
     onGroupPickerSelect: (String) -> Unit,
     groups: List<String>,
+    onExportCompare: (() -> Unit)? = null,
 ) {
     // 筛选模式 / 关键词为本地 UI 状态, 与 app 端 Dialog 同样用 rememberSaveable 持久化
     var searchMode by rememberSaveable { mutableStateOf(false) }
@@ -725,6 +726,11 @@ fun ChangeSourceScreen(
             } else {
                 TextMenuItem(stringResource(Res.string.book_source_manage)) {
                     dismiss(); menuActions.onBookSourceManage()
+                }
+                if (onExportCompare != null) {
+                    TextMenuItem("导出全源正文 (AI对比)") {
+                        dismiss(); onExportCompare()
+                    }
                 }
                 TextMenuItem(stringResource(Res.string.refresh_list)) {
                     dismiss(); menuActions.onRefreshList()

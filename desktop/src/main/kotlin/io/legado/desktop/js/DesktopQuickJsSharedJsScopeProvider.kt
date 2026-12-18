@@ -9,6 +9,7 @@ import io.legado.app.help.http.newCallStrResponse
 import io.legado.app.model.script.quickjs.QuickJsSharedJsScopeBase
 import io.legado.app.ui.compose.platform.syncGetString
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.CoroutineContext
 
@@ -45,7 +46,9 @@ object DesktopQuickJsSharedJsScopeProvider : QuickJsSharedJsScopeBase() {
     }
 
     override fun downloadJsLibContent(url: String): String? = runBlocking {
-        OkHttpClientProviders.get().okHttpClient.newCallStrResponse { url(url) }.body
+        withTimeout(12_000L) {
+            OkHttpClientProviders.get().okHttpClient.newCallStrResponse { url(url) }.body
+        }
     }
 
     override fun jsLibDownloadFailedException(url: String): Exception =

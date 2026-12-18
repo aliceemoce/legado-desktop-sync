@@ -131,6 +131,7 @@ private val desktopAppLogHost = object : AppLogHost {
 
     override fun debugPrint(tag: String, message: String, throwable: Throwable?) {
         // DEBUG 模式下输出 (替代 Android logcat Log.e)
+        if (!desktopDebug) return
         debugLog("[$tag] $message")
         throwable?.printStackTrace()
     }

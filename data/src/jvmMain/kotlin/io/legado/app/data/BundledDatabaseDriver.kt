@@ -3,8 +3,10 @@ package io.legado.app.data
 import androidx.room3.Room
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import io.legado.app.help.file.desktopAppRootDir
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
 import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * JVM 端 [AppDatabase] 单例持有者: **Room KMP + BundledSQLiteDriver 真实数据库**。
@@ -40,6 +42,15 @@ class BundledDatabaseDriver(
 
     private val dbFile: File = File(dbPath).apply { parentFile?.mkdirs() }
 
+    // Isolated from Dispatchers.IO so high-concurrency callers doing runBlockingInScope(cacheDao/cookieDao)
+    // can never starve Room3 query execution (fixes Dispatchers.IO thread-pool deadlock under load).
+    private val dbExecutor = Executors.newFixedThreadPool(4) { runnable ->
+        Thread(runnable, "legado-room-db-${dbThreadCounter.incrementAndGet()}").apply {
+            isDaemon = true
+        }
+    }
+    private val dbQueryDispatcher = dbExecutor.asCoroutineDispatcher()
+
     /**
      * 桌面端 [AppDatabase] 单例 (真实 Room 数据库)。
      *
@@ -50,7 +61,7 @@ class BundledDatabaseDriver(
             name = dbFile.absolutePath
         )
             .setDriver(BundledSQLiteDriver())
-            .setQueryCoroutineContext(Dispatchers.IO)
+            .setQueryCoroutineContext(dbQueryDispatcher)
             // 80..83 的手写 Migration 必须显式注册; autoMigrations 由 @Database 声明自动生效,
             // 与 app 端 AppDatabase.kt 同一份
             .addMigrations(*DatabaseMigrations.migrations)
@@ -70,9 +81,11 @@ class BundledDatabaseDriver(
         } catch (e: Exception) {
             // 关闭失败不传播, 避免退出流程中断
         }
+        runCatching { dbExecutor.shutdownNow() }
     }
 
     companion object {
+        private val dbThreadCounter = AtomicInteger(0)
         /**
          * 默认数据库路径: `{desktopAppRootDir}/legado.db`。
          *

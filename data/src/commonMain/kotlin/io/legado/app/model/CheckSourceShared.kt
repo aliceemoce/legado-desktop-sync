@@ -277,7 +277,18 @@ object CheckSourceShared {
             val bookType = if (isSearchBook) "搜索" else "发现"
             when (it) {
                 is ContentEmptyException -> source.addGroup("${bookType}正文失效")
-                is TocEmptyException -> source.addGroup("${bookType}目录失效")
+                is TocEmptyException -> {
+                    source.addGroup("${bookType}目录失效")
+                    io.legado.app.help.source.TocFailureRecorder.onTocLoadFailed(
+                        source = source,
+                        bookName = book.name,
+                        bookUrl = book.bookUrl,
+                        tocUrl = book.tocUrl,
+                        stage = "CheckSource-$bookType",
+                        error = it,
+                        persistToDb = false,
+                    )
+                }
                 else -> throw it
             }
         }.onSuccess {

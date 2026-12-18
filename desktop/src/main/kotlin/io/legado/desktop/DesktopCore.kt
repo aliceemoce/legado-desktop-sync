@@ -250,6 +250,12 @@ object DesktopCore {
         // - PreferenceProvider + AppConfigAccessor
         // - ReadBookConfigProviders + ThemeConfigProviders (备份格式兼容性补齐, 供 BackupShared 用)
         val desktopReadBookConfig = registerDesktopConfig()
+        // 注册目录失效落盘日志汇聚器 (writes {desktopAppRootDir()}/toc_failed_sources.jsonl)
+        io.legado.app.help.source.TocFailureLogSinks.register(io.legado.app.help.source.JvmTocFailureLogSink)
+        // 注册 AI 多源正文对比导出文件写入器 (writes {desktopUserExportDir()}/ai_compare/)
+        io.legado.app.help.book.MultiSourceCompareExportWriters.register(io.legado.app.help.book.JvmMultiSourceCompareExportWriter)
+        // 注册本地模型(Ollama/OpenAI)辅助核验器
+        io.legado.app.help.book.MultiSourceLlmJudges.register(io.legado.app.help.book.JvmMultiSourceLlmJudge)
         // 应用内语言 (PreferKey.language → JVM 默认 Locale):
         // 必须在 registerDesktopConfig 之后 (要读 pref)
         applyDesktopLanguagePref()

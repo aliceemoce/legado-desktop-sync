@@ -102,6 +102,7 @@ object WebBook {
         nextPageUrl: String? = null,
         /** 主模板第 1 页: 声明变化时按本次解析出的有效默认继续请求，而不是把整轮停住。 */
         allowFreshInvalidatedOptions: Boolean = false,
+        allowWebView: Boolean = true,
     ): BookListPage {
         // 插件虚拟源无规则可解析, 命中即转交委派 (搜索走 isSearch=true, 发现走 isSearch=false;
         // 发现路径的 key 即 exploreUrl 分类的 url 段, 交委派自行分派取数面;
@@ -137,7 +138,7 @@ object WebBook {
         if (analyzeUrl.optionSelectionsInvalidated && !allowFreshInvalidatedOptions) {
             throw ExploreOptionSelectionInvalidatedException()
         }
-        val res = checkLogin(analyzeUrl, bookSource)
+        val res = checkLogin(analyzeUrl, bookSource, allowWebView)
         return BookList.analyzeBookList(
             bookSource = bookSource,
             ruleData = ruleData,
@@ -557,10 +558,14 @@ object WebBook {
         }
     }
 
-    private suspend fun checkLogin(analyzeUrl: AnalyzeUrlCore, bookSource: BookSource) : StrResponse{
+    private suspend fun checkLogin(
+        analyzeUrl: AnalyzeUrlCore,
+        bookSource: BookSource,
+        allowWebView: Boolean = true,
+    ): StrResponse {
         var tmp: Throwable? = null
         var res = try {
-                analyzeUrl.getStrResponseAwait()
+                analyzeUrl.getStrResponseAwait(allowWebView = allowWebView)
             }catch (e: Throwable){
                 tmp = e
                 null

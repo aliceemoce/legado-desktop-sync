@@ -393,6 +393,10 @@ fun ChangeSourceContent(
 
     // region 渲染 Screen + 对话框
 
+    var showCompareExportDialog by androidx.compose.runtime.remember {
+        androidx.compose.runtime.mutableStateOf(false)
+    }
+
     ChangeSourceScreen(
         state = state,
         book = book,
@@ -415,6 +419,15 @@ fun ChangeSourceContent(
             }
         },
         groups = state.groups,
+        onExportCompare = { showCompareExportDialog = true },
+    )
+
+    io.legado.app.ui.book.changesource.MultiSourceCompareDialogHost(
+        visible = showCompareExportDialog,
+        book = book,
+        viewModel = viewModel,
+        scope = scope,
+        onDismissRequest = { showCompareExportDialog = false },
     )
 
     // WaitDialog: 切源加载目录 (对照 app 端 waitDialog + load_toc)

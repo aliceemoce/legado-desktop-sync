@@ -96,6 +96,14 @@
     kotlinx.serialization.KSerializer serializer(...);
 }
 
+# Enum 反射支持: Enum.valueOf() 会通过反射调用 EnumClass.values(),
+# 若不保留 values()/valueOf(), NanoHTTPD$Method.lookup() 在 release 包中会抛
+# NoSuchMethodException 导致所有 HTTP 请求返回 "HTTP verb POST unhandled."。
+-keepclassmembers enum * {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+}
+
 ############################
 # Room KMP: AppDatabase_Impl 等由 Room.getGeneratedImplementation 按
 # "<database类名>_Impl" 字符串反射构造, 必须保留 (桌面端 room-runtime 是 JVM jar,

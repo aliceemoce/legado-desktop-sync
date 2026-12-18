@@ -225,4 +225,14 @@ object PreferKey {
      * 关闭时回到各页面自己注册的按键式返回回调 (与本改动前一致)。
      */
     const val predictiveBack = "predictiveBack"
+
+    /**
+     * 屏蔽验证/登录弹窗: 开启时后台触发验证码、浏览器验证或后台登录弹窗直接快速失败并记日志。
+     */
+    const val blockVerificationPopup = "blockVerificationPopup"
+
+    /**
+     * 目录加载失败自动禁用源并记录: 开启时目录加载/校验失败自动禁用该书源、加失效分组与注释，并写入 JSONL 记录。
+     */
+    const val autoDisableOnTocFail = "autoDisableOnTocFail"
 }

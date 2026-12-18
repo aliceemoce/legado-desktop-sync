@@ -81,6 +81,7 @@ object WebApi {
             "/image" -> BookController.getImg(parameters)
             "/getReadConfig" -> BookController.getWebReadConfig()
             "/getReplaceRules" -> ReplaceRuleController.allRules()
+            "/exportMultiSourceCompare" -> BookController.exportMultiSourceCompare(parameters)
             else -> null
         }
     }

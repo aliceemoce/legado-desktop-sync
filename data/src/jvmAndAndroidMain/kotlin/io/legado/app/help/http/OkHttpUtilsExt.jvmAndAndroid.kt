@@ -3,6 +3,8 @@ package io.legado.app.help.http
 import io.legado.app.utils.EncodingDetect
 import io.legado.app.utils.Utf8BomUtils
 import io.legado.app.utils.randomUUIDString
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.RequestBody.Companion.asRequestBody
@@ -32,9 +34,31 @@ actual suspend fun KmpHttpClient.newCallStrResponse(
     retry: Int,
     builder: KmpRequestBuilder.() -> Unit
 ): StrResponse {
-    return newCallResponse(retry, builder).let {
-        StrResponse(it, it.body.text())
+    val requestBuilder = KmpRequestBuilder()
+    requestBuilder.apply(builder)
+    val BuiltReq = requestBuilder.build()
+    var lastResponse: okhttp3.Response? = null
+    for (i in 0..retry) {
+        val call = newCall(BuiltReq)
+        val resp = call.await()
+        if (resp.isSuccessful || i == retry) {
+            // Abort synchronous ResponseBody.bytes()/GZIPInputStream reads immediately on timeout/cancellation.
+            val cancelHook = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                if (cause != null) {
+                    runCatching { call.cancel() }
+                    runCatching { resp.close() }
+                }
+            }
+            return try {
+                StrResponse(resp, resp.body.text())
+            } finally {
+                cancelHook?.dispose()
+            }
+        }
+        runCatching { resp.close() }
+        lastResponse = resp
     }
+    return StrResponse(lastResponse!!, lastResponse.body.text())
 }
 
 actual fun KmpResponseBody.text(encode: String?): String {

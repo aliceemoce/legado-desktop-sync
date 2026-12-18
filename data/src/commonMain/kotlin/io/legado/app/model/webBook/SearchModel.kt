@@ -304,11 +304,14 @@ class SearchModel(private val scope: CoroutineScope, private val callBack: CallB
                 }
                 var invalidated = false
                 var freshInvalidated = false
-                val page = withTimeout(timeLimit) {
+                val largeSourcePool = synchronized(stateLock) { bookSources.size > 30 }
+                val effectiveTimeout = if (largeSourcePool) minOf(timeLimit, 12_000L) else timeLimit
+                val page = withTimeout(effectiveTimeout) {
                     WebBook.getBookListAwait(
                         request.source, request.searchKey, request.page,
                         nextPageUrl = request.nextPageUrl,
                         allowFreshInvalidatedOptions = request.allowFreshInvalidated,
+                        allowWebView = !largeSourcePool,
                         filter = { name, author ->
                             !request.precision || name.contains(request.searchKey) ||
                                 author.contains(request.searchKey)
@@ -482,11 +485,12 @@ class SearchModel(private val scope: CoroutineScope, private val callBack: CallB
         for (book in items) {
             book.releaseHtmlData()
         }
+        val hasItems = items.isNotEmpty()
         synchronized(stateLock) {
             if (!isCurrentSourceLocked(sourceUrl, result.searchId, result.generation)) {
                 null
             } else {
-                failedSources.remove(sourceUrl)
+                val removedFailed = failedSources.remove(sourceUrl)
                 if (!result.page.hasNextPage) {
                     exhaustedSources.add(sourceUrl)
                 } else {
@@ -499,13 +503,20 @@ class SearchModel(private val scope: CoroutineScope, private val callBack: CallB
                 } else {
                     nextPageUrls[sourceUrl] = nextPageUrl
                 }
-                mergeGroup(source, items)
-                rebuildAggregate(precision)
+                if (hasItems) {
+                    mergeGroup(source, items)
+                    rebuildAggregate(precision)
+                }
+                val prevHasMore = hasMore
                 recomputeHasMoreLocked()
                 currentCoroutineContext().ensureActive()
-                callBack.onSearchSuccess(searchBooks)
-                callBack.onSearchGroupsChanged(groupSnapshot())
-                callBack.onSearchHasMoreChanged(hasMore)
+                if (hasItems) {
+                    callBack.onSearchSuccess(searchBooks)
+                    callBack.onSearchGroupsChanged(groupSnapshot())
+                }
+                if (hasItems || removedFailed || prevHasMore != hasMore) {
+                    callBack.onSearchHasMoreChanged(hasMore)
+                }
                 if (result.freshInvalidated) {
                     callBack.onSearchOptionsRefreshed(sourceUrl)
                 }

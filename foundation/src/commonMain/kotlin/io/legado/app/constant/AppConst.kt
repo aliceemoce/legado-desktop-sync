@@ -21,7 +21,7 @@ object AppConst {
     /** 注入所有 JS eval 作用域的 platform 变量值，KMP 各端按 expect/actual 取真实平台标识 (android/desktop/ios/ohos)。 */
     val JS_PLATFORM: String get() = jsPlatform()
 
-    const val MAX_THREAD = 9
+    const val MAX_THREAD = 128
 
     const val DEFAULT_WEBDAV_ID = -1L
 

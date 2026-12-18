@@ -44,3 +44,7 @@ oh_modules/
 # JVM 崩溃现场 (hs_err_pid*.log) 与 JIT 重放日志 (replay_pid*.log)
 hs_err_pid*.log
 replay_pid*.log
+
+# 本地便携版构建产物与本地 Gradle 分发包（体积大，不入库）
+/dist/
+/gradle/wrapper/gradle-9.6.0-bin.zip

@@ -12,6 +12,7 @@ import okhttp3.ConnectionSpec
 import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.Credentials
+import okhttp3.Dispatcher
 import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import java.net.InetSocketAddress
@@ -63,7 +64,13 @@ private fun createOkHttpClient(): OkHttpClient {
         ConnectionSpec.CLEARTEXT
     )
 
+    val dispatcher = Dispatcher().apply {
+        maxRequests = 256
+        maxRequestsPerHost = 16
+    }
+
     val builder = OkHttpClient.Builder()
+        .dispatcher(dispatcher)
         .connectTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)

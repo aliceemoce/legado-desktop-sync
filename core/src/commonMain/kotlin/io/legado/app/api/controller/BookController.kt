@@ -604,6 +604,54 @@ object BookController {
         return returnData.setData(data)
     }
 
+    suspend fun exportMultiSourceCompare(parameters: Map<String, List<String>>): ReturnData {
+        val returnData = ReturnData()
+        val name = parameters["name"]?.firstOrNull()?.trim().orEmpty()
+        if (name.isEmpty()) {
+            return returnData.setErrorMsg("参数name不能为空")
+        }
+        val author = parameters["author"]?.firstOrNull()?.trim().orEmpty()
+        val scopeParam = parameters["scope"]?.firstOrNull()?.trim()?.lowercase() ?: "chapter"
+        val scope = when (scopeParam) {
+            "full", "full_book", "book" -> io.legado.app.help.book.MultiSourceCompareScope.FULL_BOOK
+            "range", "chapter_range" -> io.legado.app.help.book.MultiSourceCompareScope.CHAPTER_RANGE
+            else -> io.legado.app.help.book.MultiSourceCompareScope.SINGLE_CHAPTER
+        }
+        val chapterOneBased = (parameters["chapter"]?.firstOrNull()?.toIntOrNull()
+            ?: parameters["from"]?.firstOrNull()?.toIntOrNull()
+            ?: 1).coerceAtLeast(1)
+        val toOneBased = (parameters["to"]?.firstOrNull()?.toIntOrNull() ?: chapterOneBased)
+            .coerceAtLeast(chapterOneBased)
+        val titleHint = parameters["chapterTitle"]?.firstOrNull()?.trim().orEmpty()
+        val maxSources = (parameters["maxSources"]?.firstOrNull()?.toIntOrNull() ?: 0).coerceAtLeast(0)
+        val concurrency = (parameters["concurrency"]?.firstOrNull()?.toIntOrNull()
+            ?: AppConfigProviders.get().threadCount).coerceIn(1, io.legado.app.constant.AppConst.MAX_THREAD)
+        val allowWebView = parameters["allowWebView"]?.firstOrNull()?.lowercase() == "true"
+        val llmUrl = parameters["llmUrl"]?.firstOrNull()?.trim().orEmpty()
+        val llmModel = parameters["llmModel"]?.firstOrNull()?.trim().orEmpty()
+
+        return runCatching {
+            val result = io.legado.app.help.book.MultiSourceCompareService.export(
+                io.legado.app.help.book.MultiSourceCompareRequest(
+                    bookName = name,
+                    author = author,
+                    scope = scope,
+                    startChapterIndex = chapterOneBased - 1,
+                    endChapterIndex = toOneBased - 1,
+                    chapterTitleHint = titleHint,
+                    maxSources = maxSources,
+                    concurrency = concurrency,
+                    allowWebViewInSearch = allowWebView,
+                    llmBaseUrl = llmUrl,
+                    llmModel = llmModel,
+                )
+            )
+            returnData.setData(result)
+        }.getOrElse {
+            returnData.setErrorMsg(it.message ?: it::class.simpleName ?: "导出多源正文失败")
+        }
+    }
+
 }
 
 /**

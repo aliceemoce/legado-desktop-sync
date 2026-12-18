@@ -46,6 +46,7 @@ object SharedCookieStore : CookieStoreBase(), CookieStoreProvider {
     }
 
     override fun onClearOkHttpCookie() {
+        io.legado.app.help.AppCacheManager.clearCookieMemory()
         runBlockingInScope(EmptyCoroutineContext) {
             AppDbProviders.get().cookieDao.deleteOkHttp()
         }
@@ -57,9 +58,10 @@ object SharedCookieStore : CookieStoreBase(), CookieStoreProvider {
     public override fun getCookieNoSession(url: String): String {
         val domain = NetworkUtils.getSubDomain(url)
         val cacheCookie = CacheManager.getFromMemory("${domain}_cookie") as? String
-        return cacheCookie
-            ?: runBlockingInScope(EmptyCoroutineContext) { AppDbProviders.get().cookieDao.get(domain) }?.cookie
-            ?: ""
+        if (cacheCookie != null) return cacheCookie
+        val dbCookie = runBlockingInScope(EmptyCoroutineContext) { AppDbProviders.get().cookieDao.get(domain) }?.cookie ?: ""
+        CacheManager.putMemory("${domain}_cookie", dbCookie)
+        return dbCookie
     }
 
     /** 对照 app 端 CookieManager.getSessionCookie。 */

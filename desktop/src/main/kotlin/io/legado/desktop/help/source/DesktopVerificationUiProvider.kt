@@ -98,6 +98,13 @@ object DesktopVerificationUiProvider : VerificationUiProvider {
         refetchAfterSuccess: Boolean,
     ) {
         val sourceKey = source.getKey()
+        if (System.getProperty("java.awt.headless") == "true") {
+            if (verification) {
+                SourceVerificationHelpShared.setResult(sourceKey, "")
+                SourceVerificationHelpShared.notifyResultArrived(sourceKey)
+            }
+            return
+        }
         // 原始 HTML 场景在这里直接返回, 不解析地址: 内容不是地址, 解析失败或把内容当历史
         // 地址交给浏览器都会导致页面打不开。验证流程强制后台线程, 用 runBlocking 同步取回,
         // 保持"引擎不可用 / 窗口打开失败"仍同步抛, 避免等待线程永久挂起。

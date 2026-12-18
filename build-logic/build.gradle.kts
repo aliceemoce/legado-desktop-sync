@@ -3,6 +3,10 @@ plugins {
 }
 
 repositories {
+    maven { url = uri("https://maven.aliyun.com/repository/google") }
+    maven { url = uri("https://maven.aliyun.com/repository/central") }
+    maven { url = uri("https://maven.aliyun.com/repository/gradle-plugin") }
+    maven { url = uri("https://maven.aliyun.com/repository/public") }
     google()
     mavenCentral()
     gradlePluginPortal()
@@ -13,9 +17,8 @@ group = "io.legado.buildlogic"
 
 java {
     toolchain {
-        // 保持 17: 约定插件字节码由 Gradle daemon 自身加载, daemon 可能仍跑系统 JDK 17
-        // (命令行 gradlew) 而非 Android Studio 的 JBR 21; 17 字节码在两者上都能加载。
-        languageVersion.set(JavaLanguageVersion.of(17))
+        // 本机仅安装 JBR 21 (Android Studio), 故调为 21 免拉取远端 JDK 17
+        languageVersion.set(JavaLanguageVersion.of(21))
     }
 }
 

@@ -6,7 +6,24 @@ import io.legado.app.data.entities.Cache
 import io.legado.app.help.coroutine.runBlockingInScope
 import io.legado.app.model.analyzeRule.QueryTTF
 import io.legado.app.utils.systemCurrentTimeMillis
+import kotlin.concurrent.Volatile
 import kotlin.coroutines.EmptyCoroutineContext
+
+private class CachedDbEntry(val value: String?, val deadline: Long)
+
+private val dbKvCache = CommonLruCache<String, CachedDbEntry>(4096)
+
+@Volatile
+private var cachedDbOwner: Any? = null
+
+private fun ensureDbCacheGeneration(): io.legado.app.data.AppDbAccessor {
+    val accessor = AppDbProviders.get()
+    if (cachedDbOwner !== accessor) {
+        dbKvCache.clear()
+        cachedDbOwner = accessor
+    }
+    return accessor
+}
 
 /**
  * 最多只缓存 50M 的数据, 防止 OOM。
@@ -56,6 +73,23 @@ object AppCacheManager {
                 || it.startsWith("loginHeader_")
                 || it.startsWith("sourceVariable_")
             ) {
+                memoryLruCache.remove(it)
+            }
+        }
+        dbKvCache.snapshot().keys.forEach {
+            if (it.startsWith("v_")
+                || it.startsWith("userInfo_")
+                || it.startsWith("loginHeader_")
+                || it.startsWith("sourceVariable_")
+            ) {
+                dbKvCache.remove(it)
+            }
+        }
+    }
+
+    fun clearCookieMemory() {
+        memoryLruCache.snapshot().keys.forEach {
+            if (it.endsWith("_cookie")) {
                 memoryLruCache.remove(it)
             }
         }
@@ -109,9 +143,12 @@ object CacheManager {
         when (value) {
             is ByteArray -> FileCacheProviders.get().put(key, value, saveTime)
             else -> {
-                val cache = Cache(key, value.toString(), deadline)
+                val strValue = value.toString()
+                val cache = Cache(key, strValue, deadline)
+                val accessor = ensureDbCacheGeneration()
+                dbKvCache.put(key, CachedDbEntry(strValue, deadline))
                 // @JsApi 暴露给 JS 引擎, 不能 suspend; 详见 object 级 runBlockingInScope 保留说明
-                runBlockingInScope(EmptyCoroutineContext) { AppDbProviders.get().cacheDao.insert(cache) }
+                runBlockingInScope(EmptyCoroutineContext) { accessor.cacheDao.insert(cache) }
             }
         }
     }
@@ -130,11 +167,19 @@ object CacheManager {
     }
 
     fun get(key: String): String? {
+        val accessor = ensureDbCacheGeneration()
+        val now = systemCurrentTimeMillis()
+        val memHit = dbKvCache[key]
+        if (memHit != null) {
+            return if (memHit.deadline == 0L || memHit.deadline > now) memHit.value else null
+        }
         // @JsApi 暴露给 JS 引擎, 不能 suspend; 详见 object 级 runBlockingInScope 保留说明
-        val cache = runBlockingInScope(EmptyCoroutineContext) { AppDbProviders.get().cacheDao.get(key) }
-        if (cache != null && (cache.deadline == 0L || cache.deadline > systemCurrentTimeMillis())) {
+        val cache = runBlockingInScope(EmptyCoroutineContext) { accessor.cacheDao.get(key) }
+        if (cache != null && (cache.deadline == 0L || cache.deadline > now)) {
+            dbKvCache.put(key, CachedDbEntry(cache.value, cache.deadline))
             return cache.value
         }
+        dbKvCache.put(key, CachedDbEntry(null, 0L))
         return null
     }
 
@@ -169,8 +214,10 @@ object CacheManager {
     }
 
     fun delete(key: String) {
+        val accessor = ensureDbCacheGeneration()
+        dbKvCache.put(key, CachedDbEntry(null, 0L))
         // @JsApi 暴露给 JS 引擎, 不能 suspend; 详见 object 级 runBlockingInScope 保留说明
-        runBlockingInScope(EmptyCoroutineContext) { AppDbProviders.get().cacheDao.delete(key) }
+        runBlockingInScope(EmptyCoroutineContext) { accessor.cacheDao.delete(key) }
         deleteMemory(key)
         FileCacheProviders.get().remove(key)
     }

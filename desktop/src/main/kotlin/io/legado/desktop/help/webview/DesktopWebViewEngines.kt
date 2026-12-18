@@ -40,6 +40,9 @@ object DesktopWebViewEngines {
      */
     @Synchronized
     fun get(forceRefresh: Boolean = false): DesktopWebViewEngine? {
+        if (System.getProperty("java.awt.headless") == "true") {
+            return null
+        }
         resolved?.let { if (!forceRefresh) return it }
         val engine = candidates().firstOrNull { probe(it, forceRefresh) }
         resolved = engine

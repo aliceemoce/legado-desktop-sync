@@ -74,9 +74,9 @@ object AppLog {
                 mLogs.removeLastOrNull()
             }
             mLogs.add(0, Triple(now, message, throwable))
-            h?.debugPrint(tag, message, throwable)
             publishLogsLocked()
         }
+        h?.debugPrint(tag, message, throwable)
     }
 
     // 短参显式重载: 补回原 @JvmOverloads 生成的 JVM 签名 (commonMain 无该注解,
@@ -108,9 +108,9 @@ object AppLog {
                 mLogs.removeLastOrNull()
             }
             mLogs.add(0, Triple(now, message, throwable))
-            h?.debugPrint(tag, message, throwable)
             publishLogsLocked()
         }
+        h?.debugPrint(tag, message, throwable)
     }
 
     // 短参重载: 同 [put], 恢复原版 JVM 签名面 (书源 jsLib 可能调用 putNotSave)

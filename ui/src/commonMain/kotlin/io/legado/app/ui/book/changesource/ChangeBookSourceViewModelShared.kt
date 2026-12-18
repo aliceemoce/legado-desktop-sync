@@ -560,7 +560,18 @@ class ChangeBookSourceViewModelShared(
      * 5. 若需 loadWordCount 则 loadBookWordCount, 否则 searchSuccess。
      */
     private suspend fun loadBookToc(source: BookSource, book: Book) {
-        val chapters = WebBook.getChapterListAwait(source, book).getOrThrow()
+        val chapters = WebBook.getChapterListAwait(source, book).getOrElse { e ->
+            io.legado.app.help.source.TocFailureRecorder.onTocLoadFailed(
+                source = source,
+                bookName = book.name,
+                bookUrl = book.bookUrl,
+                tocUrl = book.tocUrl,
+                stage = "ChangeSource",
+                error = e,
+                persistToDb = true,
+            )
+            throw e
+        }
         for (chapter in chapters) {
             chapter.internString()
         }
@@ -781,7 +792,18 @@ class ChangeBookSourceViewModelShared(
             if (book.tocUrl.isEmpty()) {
                 WebBook.getBookInfoAwait(source, book)
             }
-            val toc = WebBook.getChapterListAwait(source, book).getOrThrow()
+            val toc = WebBook.getChapterListAwait(source, book).getOrElse { e ->
+                io.legado.app.help.source.TocFailureRecorder.onTocLoadFailed(
+                    source = source,
+                    bookName = book.name,
+                    bookUrl = book.bookUrl,
+                    tocUrl = book.tocUrl,
+                    stage = "ChangeSource-getToc",
+                    error = e,
+                    persistToDb = true,
+                )
+                throw e
+            }
             Pair(toc, source)
         }
     }
@@ -980,6 +1002,16 @@ class ChangeBookSourceViewModelShared(
         name = book.name
         author = book.author
     }
+
+    /** 当前换源搜到的候选结果快照（供 AI 多源正文对比导出复用，避免重复搜索）。 */
+    fun currentCandidatesSnapshot(): List<SearchBook> =
+        runCatching { searchBooks.toList() }.getOrElse { emptyList() }
+
+    /** 当前已加载详情书籍快照。 */
+    fun cachedBooksSnapshot(): Map<String, Book> = bookMap.toMap()
+
+    /** 当前已缓存目录快照。 */
+    fun cachedTocSnapshot(): Map<String, List<BookChapter>> = tocMap.toMap()
 
     /**
      * 释放资源 (对照原 `onCleared`)。

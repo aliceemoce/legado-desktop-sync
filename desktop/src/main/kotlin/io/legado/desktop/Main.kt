@@ -1222,5 +1222,44 @@ internal fun initDesktopRuntimeEnvironment(explicitDataDir: File? = null) {
         else -> "liblegado_quickjs.so"
     }
     val libFile = resDirFile?.let { File(it, libName).takeIf { file -> file.isFile } }
+    configureSkikoLibraryPathFallback(resDirFile)
     DesktopCore.initRuntimeEnvironment(dataDir, libFile)
 }
+
+/**
+ * Skiko 原生库路径兜底 (无头 --server / `java -cp` 直启场景)。
+ *
+ * jpackage 产物靠 app/legado.cfg 注入 `-Dskiko.library.path=$APPDIR`; 但按 ServerMode 文档的
+ * “任意产物” 跑法 (`java -cp "<app 目录内全部 jar>" io.legado.desktop.MainKt --server`) 启动
+ * 不带该属性。此时 compose resources 取串 (syncGetString → getString → ResourceEnvironment →
+ * SystemTheme → SystemThemeHelper.<clinit> → Library.load("skiko")) 首次触发 skiko 加载会失败,
+ * 表现为 `NoClassDefFoundError: Could not initialize class org.jetbrains.skiko.SystemThemeHelper`
+ * —— 无头模式下书源走 WebView 回退等任何要提示文案的路径都会撞上。
+ *
+ * 属性未设时在 app 目录 (resources 的上级 / 代码来源 jar 所在目录) 找 skiko 原生库, 找到即设。
+ * 开发期库在 classpath jar 里、没有独立文件, 此处不设, 行为不变。
+ */
+private fun configureSkikoLibraryPathFallback(resDirFile: File?) {
+    if (!System.getProperty("skiko.library.path").isNullOrBlank()) return
+    val codeSourceDir = runCatching {
+        DesktopCore::class.java.protectionDomain?.codeSource?.location?.toURI()
+            ?.let(::File)
+            ?.let { if (it.isFile) it.parentFile else it }
+    }.getOrNull()
+    val candidates = listOfNotNull(
+        resDirFile,
+        resDirFile?.parentFile,
+        codeSourceDir,
+        codeSourceDir?.parentFile,
+    ).distinct()
+    val dir = candidates.firstOrNull { it.isDirectory && hasSkikoNativeLibrary(it) } ?: return
+    System.setProperty("skiko.library.path", dir.absolutePath)
+    AppLog.put("skiko native 库已定位: ${dir.absolutePath}", tag = TAG)
+}
+
+private fun hasSkikoNativeLibrary(dir: File): Boolean =
+    dir.listFiles()?.any { f ->
+        f.isFile &&
+            (f.name.startsWith("skiko-") || f.name.startsWith("libskiko")) &&
+            (f.name.endsWith(".dll", true) || f.name.endsWith(".so", true) || f.name.endsWith(".dylib", true))
+    } == true

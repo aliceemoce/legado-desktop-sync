@@ -401,6 +401,18 @@ fun OtherConfigScreen(
                 summary = summaryRecordLog,
                 defaultValue = false,
             )
+            switchPreference(
+                prefKey = PreferKey.blockVerificationPopup,
+                title = "屏蔽验证弹窗",
+                summary = "搜索或加载目录触发验证码、浏览器验证或后台登录时快速失败，不弹窗也不卡死",
+                defaultValue = true,
+            )
+            switchPreference(
+                prefKey = PreferKey.autoDisableOnTocFail,
+                title = "目录加载失败自动禁用源并记录",
+                summary = "目录加载或校验失败时自动禁用该书源、标注目录失效分组与注释，并写入日志供后续修源",
+                defaultValue = true,
+            )
             // 记录堆转储: 只有 Android CrashHandler 在 OOM 时读它
             if (showHeapDumpRecord) {
                 switchPreference(

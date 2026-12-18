@@ -327,6 +327,10 @@ interface BaseSource : JsExtensionsCommon {
         // 双空时 showSourceLogin 什么都不弹, 等待方只能空转到超时, 故直接返回
         if (!hasLogin()) return
         val blocking = !JsExtensionsPlatform.isMainThread()
+        if (blocking && io.legado.app.help.config.AppConfigProviders.get().blockVerificationPopup) {
+            AppLog.put("已屏蔽后台登录弹窗 [${getTag()}]")
+            return
+        }
         val key = getKey()
         // 登记早于 tryEmit: 否则 UI 侧的唤醒可能落在 prepare 之前被清掉
         if (blocking) SourceVerificationHelpShared.prepareLoginWait(key)
@@ -338,6 +342,12 @@ interface BaseSource : JsExtensionsCommon {
      * 请求弹出源变量对话框(供 JS source.showSourceVariableDialog() 调用)。
      */
     fun showSourceVariableDialog() {
+        if (!JsExtensionsPlatform.isMainThread() &&
+            io.legado.app.help.config.AppConfigProviders.get().blockVerificationPopup
+        ) {
+            AppLog.put("已屏蔽后台源变量弹窗 [${getTag()}]")
+            return
+        }
         FlowBus.with(EventBus.SOURCE_UI_REQUEST).tryEmit(SourceUiRequest.SourceVariable(this))
     }
 }
