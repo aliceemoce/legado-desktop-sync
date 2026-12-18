@@ -1060,7 +1060,13 @@ val cdsRuntimeImageDir = layout.buildDirectory.dir("compose/tmp/main/runtime").g
 // runtime/bin 没有 java.exe, CDS dump 必失败。afterEvaluate 在插件配置之后执行, 用 named
 // 追加配置 action 才能真正覆盖; 拿不到属性仍当场失败, 不静默降级。
 afterEvaluate {
-    tasks.named("createRuntimeImage") {
+    // CMP 1.13 会为 debug/main 与 release 各注册一个 jlink task:
+    // createRuntimeImage (compose/tmp/main/runtime) 与 createReleaseRuntimeImage
+    // (compose/tmp/main-release/runtime)。两处都必须关掉 strip-native-commands,
+    // 否则 release 链复制走的 runtime 里没有 java.exe, 也没有 CDS 归档。
+    tasks.matching {
+        it.name == "createRuntimeImage" || it.name == "createReleaseRuntimeImage"
+    }.configureEach {
         val getter = javaClass.methods.firstOrNull { it.name.startsWith("getStripNativeCommands") }
             ?: error(
                 "AbstractJLinkTask.stripNativeCommands 不存在 (插件版本差异): CDS 归档将无法生成, " +
@@ -1069,7 +1075,7 @@ afterEvaluate {
         @Suppress("UNCHECKED_CAST") // internal 属性 getter 擦除后 cast 为 Property<Any>
         (getter.invoke(this) as Property<Any>).set(false)
         logger.lifecycle(
-            "[legado-desktop] jlink --strip-native-commands=false 已启用 (为 CDS 归档保留 bin/java)"
+            "[legado-desktop] ${name}: jlink --strip-native-commands=false 已启用 (为 CDS 归档保留 bin/java)"
         )
     }
 }
@@ -1133,6 +1139,58 @@ val dumpCdsArchive = tasks.register("dumpCdsArchive") {
     }
 }
 
+val cdsReleaseRuntimeImageDir =
+    layout.buildDirectory.dir("compose/tmp/main-release/runtime").get().asFile
+
+val dumpReleaseCdsArchive = tasks.register("dumpReleaseCdsArchive") {
+    group = "compose desktop distribution"
+    description = "为 release jlink JRE 生成默认 CDS 归档 (createReleaseDistributable 实际复制的 runtime)"
+    dependsOn("createReleaseRuntimeImage")
+
+    val runtimeImageDir = cdsReleaseRuntimeImageDir
+    val isWindowsHost = OperatingSystem.current().isWindows
+    val serverDir = runtimeImageDir.resolve(
+        if (isWindowsHost) "bin/server" else "lib/server",
+    )
+    val baseArchive = File(serverDir, "classes.jsa")
+    val nocoopsArchive = File(serverDir, "classes_nocoops.jsa")
+    outputs.upToDateWhen { false }
+
+    doLast {
+        val javaExe = runtimeImageDir.resolve(
+            if (isWindowsHost) "bin/java.exe" else "bin/java",
+        )
+        if (!javaExe.isFile) {
+            throw GradleException(
+                "CDS dump 失败: jlink 输出 $runtimeImageDir 里没有启动器 $javaExe —— "
+                        + "需在 createReleaseRuntimeImage 里保持 --strip-native-commands=false"
+            )
+        }
+        val pb = ProcessBuilder(listOf(javaExe.absolutePath, "-Xshare:dump"))
+        pb.directory(runtimeImageDir)
+        pb.redirectErrorStream(true)
+        val proc = pb.start()
+        val output = proc.inputStream.bufferedReader().use { it.readText() }
+        val exit = proc.waitFor()
+        output.lines().filter { it.isNotBlank() }
+            .forEach { logger.lifecycle("[cds-dump] $it") }
+        if (exit != 0) {
+            throw GradleException("CDS dump 失败 (exit=$exit):\n$output")
+        }
+        if (nocoopsArchive.isFile && !nocoopsArchive.delete()) {
+            throw GradleException("冗余 CDS 归档删除失败: $nocoopsArchive")
+        }
+        if (!baseArchive.isFile) {
+            throw GradleException(
+                "CDS dump 退出码为 0 但未产出 $baseArchive —— -Xshare:auto 会继续空转, 拒绝静默放行"
+            )
+        }
+        logger.lifecycle(
+            "[legado-desktop] release CDS 归档已生成: ${baseArchive.name} (${baseArchive.length() / 1024} KB)"
+        )
+    }
+}
+
 // 确保 “复制 jlink 输出”的下游 task (app image 与各类安装包) 都在 CDS 归档生成之后才跑,
 // 否则 jpackage 会先把没有 .jsa 的 runtime 复制走。
 tasks.matching {
@@ -1143,7 +1201,16 @@ tasks.matching {
         "packageReleaseDeb", "packageReleaseRpm", "packageReleaseDmg",
     )
 }.configureEach {
-    dependsOn(dumpCdsArchive)
+    if (name.startsWith("createRelease") || name.startsWith("packageRelease")) {
+        dependsOn(dumpReleaseCdsArchive)
+    } else {
+        dependsOn(dumpCdsArchive)
+    }
+}
+// createReleaseDistributableImpl 是真正执行 jpackage 并把 main-release/runtime 复制进
+// app image 的 task; 必须直接依赖 dumpReleaseCdsArchive, 保证复制发生在归档写入之后。
+tasks.matching { it.name == "createReleaseDistributableImpl" }.configureEach {
+    dependsOn(dumpReleaseCdsArchive)
 }
 
 // Compose 的 deb/rpm 打包 task 不依赖 app image (jpackage 能自 --input 直接构建), 而
