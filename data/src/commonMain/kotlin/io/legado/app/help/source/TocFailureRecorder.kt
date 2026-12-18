@@ -94,7 +94,6 @@ object TocFailureRecorder {
             if (persistToDb) {
                 runCatching {
                     AppDbProviders.get().bookSourceDao.update(source)
-                    SourceHelp.evict(source.bookSourceUrl)
                 }.onFailure {
                     if (it is CancellationException) throw it
                     AppLog.put("自动禁用目录失效源写库失败 [${source.bookSourceName}]: ${it.message}", it)
