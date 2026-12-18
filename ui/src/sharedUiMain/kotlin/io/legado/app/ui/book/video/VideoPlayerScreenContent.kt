@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.absolutePadding
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -29,13 +30,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.AlertDialog
 import androidx.compose.material.CircularProgressIndicator
 import androidx.compose.material.DropdownMenuItem
 import androidx.compose.material.Icon
 import androidx.compose.material.IconButton
 import androidx.compose.material.Text
-import androidx.compose.material.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -48,7 +47,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -64,12 +63,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.legado.app.data.entities.BookChapter
 import io.legado.app.data.entities.VideoResolution
-import io.legado.app.ui.compose.component.AppDialogSizes
+import io.legado.app.ui.compose.component.AlertButton
+import io.legado.app.ui.compose.component.AppAlertDialog
 import io.legado.app.ui.compose.component.ChapterLoadStateOverlay
 import io.legado.app.ui.compose.component.AppDropdownMenu
 import io.legado.app.ui.compose.component.AppRadioButton
 import io.legado.app.ui.compose.component.AppTitleBar
-import io.legado.app.ui.compose.component.appDialogSize
 import io.legado.app.ui.compose.platform.rememberColor
 import io.legado.app.ui.compose.platform.rememberPainter
 import io.legado.app.ui.compose.theme.AppTheme
@@ -96,7 +95,6 @@ import legado.ui.generated.resources.video_unlock
 import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.compose.resources.stringResource
 import kotlin.math.abs
-import kotlinx.coroutines.launch
 
 /**
  * 手机 vs 宽屏断点: 容器宽 < DesignTokens.wideScreenMinWidth 视为手机 (宽边判定, 对齐音频页
@@ -127,10 +125,11 @@ import kotlinx.coroutines.launch
  * @param onTitleClick 标题区点击回调 (对照 Activity onTitleClick)
  * @param titleActions 标题栏右侧 actions (由 Route 注入 refresh/shelf/overflowMenu)
  * @param isFullScreen 全屏态 (隐藏标题栏与选集网格, 对照 Activity isFullScreen)
+ * @param videoAspectRatio 当前画面显示比例 (宽/高, null = 未就绪): 竖屏 (<1) 时播放区按 1:1, 其余 16:9
  * @param chapters 章节列表 (选集网格数据源)
  * @param displayTitles 章节显示标题 (与 [chapters] 同序)
  * @param countWords 是否显示章节字数 (对照 AppConfig.tocCountWords)
- * @param onOpenChapter 选集点击回调 (章节索引)
+ * @param onOpenChapter 选集点击回调 (本条章址, 禁止旧序号改投)
  */
 @Composable
 fun VideoPlayerScreenContent(
@@ -146,10 +145,11 @@ fun VideoPlayerScreenContent(
     onTitleClick: () -> Unit = {},
     titleActions: @Composable RowScope.() -> Unit = {},
     isFullScreen: Boolean = false,
+    videoAspectRatio: Float? = null,
     chapters: List<BookChapter> = emptyList(),
     displayTitles: List<String> = emptyList(),
     countWords: Boolean = false,
-    onOpenChapter: (Int) -> Unit = {},
+    onOpenChapter: (String) -> Unit = {},
     // 容器背景: 恒透明, 由路由页面容器统一供给背景 (主题纯色或页面级壁纸层);
     // 黑底只在视频渲染区内 (mpv/播放器表面自绘)
     containerColor: Color = Color.Transparent,
@@ -195,8 +195,7 @@ fun VideoPlayerScreenContent(
                             }
 
                         // 平板/桌面横排: 左视频 + 右选集网格 (视频盒子 weight 占剩余, 网格固定窄栏)
-                        // 视频上限用 maxWidth, 实际宽度由视频盒子 (容器宽 - 列表宽) 钳制;
-                        // 不再用 60% 上限 —— 那会让视频比盒子窄、居中后左右留白
+                        // 视频上限给整行宽: 实际宽度由格子约束 (行宽 - 列表宽) 收窄
                         maxWidth > maxHeight ->
                             VideoBody(
                                 vertical = false,
@@ -204,6 +203,7 @@ fun VideoPlayerScreenContent(
                                 videoMaxWidth = maxWidth,
                                 gridMaxWidth = (maxWidth * 0.35f)
                                     .coerceAtMost(DesignTokens.sidePanelMaxWidth),
+                                videoAspectRatio = videoAspectRatio,
                                 chapters = chapters,
                                 displayTitles = displayTitles,
                                 durIndex = curChapterIndex,
@@ -218,6 +218,8 @@ fun VideoPlayerScreenContent(
                                 vertical = true,
                                 videoMaxHeight = maxHeight * 2f / 3f,
                                 videoMaxWidth = maxWidth,
+                                gridMaxWidth = maxWidth,
+                                videoAspectRatio = videoAspectRatio,
                                 chapters = chapters,
                                 displayTitles = displayTitles,
                                 durIndex = curChapterIndex,
@@ -243,26 +245,31 @@ fun VideoPlayerScreenContent(
  *
  * @param vertical true=竖排 (上视频下网格); false=横排 (左视频右网格)
  * @param videoMaxHeight 视频区可用的最大高度 (竖排时给网格让出空间)
- * @param videoMaxWidth 视频区可用的最大宽度 (横排时给网格让出空间)
- * @param gridMaxWidth 横排时网格固定宽度 (null = 与视频各占一半, 对照旧行为)
+ * @param videoMaxWidth 视频区可用的最大宽度 (横排时格子约束再收窄)
+ * @param gridMaxWidth 横排时右侧网格的固定栏宽 (竖排不读取该值)
+ * @param videoAspectRatio 当前画面显示比例 (宽/高, null = 未就绪): 竖屏 (<1) 按 1:1
  */
 @Composable
 private fun VideoBody(
     vertical: Boolean,
     videoMaxHeight: Dp,
     videoMaxWidth: Dp,
-    gridMaxWidth: Dp? = null,
+    gridMaxWidth: Dp,
+    videoAspectRatio: Float? = null,
     chapters: List<BookChapter>,
     displayTitles: List<String>,
     durIndex: Int,
     countWords: Boolean,
-    onOpenChapter: (Int) -> Unit,
+    onOpenChapter: (String) -> Unit,
     videoRenderSlot: @Composable (Modifier) -> Unit,
 ) {
-    // 按 16:9 在可用区域内收窄视频宽
-    val videoWidth = minOf(videoMaxWidth, videoMaxHeight * 16f / 9f)
+    // 竖屏画面 (显示比例 宽/高 < 1) 用 1:1 的画面框: 16:9 横框会把竖屏画面压成两侧大片黑边;
+    // 横屏画面与比例未就绪 (首帧前) 沿用 16:9。宽按可用宽与高取小, 超宽由格子约束再收窄、
+    // 超出可用高时由比例修饰符回落到高度受限尺寸 (不会撑出格子)
+    val videoRatio = if (videoAspectRatio != null && videoAspectRatio < 1f) 1f else 16f / 9f
+    val videoWidth = minOf(videoMaxWidth, videoMaxHeight * videoRatio)
     val video: @Composable () -> Unit = {
-        Box(Modifier.width(videoWidth).aspectRatio(16f / 9f)) {
+        Box(Modifier.width(videoWidth).aspectRatio(videoRatio)) {
             videoRenderSlot(Modifier.matchParentSize())
         }
     }
@@ -286,12 +293,8 @@ private fun VideoBody(
             Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
                 video()
             }
-            if (gridMaxWidth != null) {
-                // 固定窄栏 (对照音频页侧栏): 网格在栏内按自身宽度自适应列数
-                Box(Modifier.width(gridMaxWidth)) { grid() }
-            } else {
-                Box(Modifier.weight(1f)) { grid() }
-            }
+            // 固定窄栏 (对照音频页侧栏): 网格在栏内按自身宽度自适应列数
+            Box(Modifier.width(gridMaxWidth)) { grid() }
         }
     }
 }
@@ -769,7 +772,7 @@ fun SpeedButton(
 }
 
 /**
- * 档位选择钮 (显示当前档名, 点击弹 AlertDialog 单选; 传"线路"标题即线路钮, 复用同一交互)。
+ * 档位选择钮 (显示当前档名, 点击弹单选对话框; [titleText] 覆盖对话框标题)。
  */
 @Composable
 fun ResolutionButton(
@@ -797,55 +800,46 @@ fun ResolutionButton(
             .padding(DesignTokens.spacingDefault),
     )
     if (showDialog) {
-        AlertDialog(
+        AppAlertDialog(
             onDismissRequest = { showDialog = false },
-            title = { Text(titleText) },
-            text = {
-                // 单选列表 (对照 app 端 VideoPlayActivity.showResolutionDialog 的 singleChoiceItems 交互;
-                // 条目不叠加额外 padding, 最小高度取主题 viewHeightLarge)
-                Column {
-                    resolutions.forEachIndexed { index, resolution ->
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = DesignTokens.viewHeightLarge)
-                                .selectable(
-                                    selected = index == currentResolutionIndex,
-                                    role = Role.RadioButton,
-                                    onClick = {
-                                        showDialog = false
-                                        if (index != currentResolutionIndex) {
-                                            onSwitchResolution(index)
-                                        }
-                                    },
-                                ),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(DesignTokens.spacingMd),
-                        ) {
-                            AppRadioButton(
+            title = titleText,
+            cancelButton = AlertButton(stringResource(Res.string.cancel)),
+        ) {
+            // 单选列表 (对照 app 端 VideoPlayActivity.showResolutionDialog 的 singleChoiceItems 交互;
+            // 条目不叠加额外 padding, 最小高度取主题 viewHeightLarge)
+            Column {
+                resolutions.forEachIndexed { index, resolution ->
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = DesignTokens.viewHeightLarge)
+                            .selectable(
                                 selected = index == currentResolutionIndex,
-                                onClick = null,
-                            )
-                            Text(
-                                text = resolution.name,
-                                color = AppTheme.colors.primaryText,
-                                fontSize = 16.sp,
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
+                                role = Role.RadioButton,
+                                onClick = {
+                                    showDialog = false
+                                    if (index != currentResolutionIndex) {
+                                        onSwitchResolution(index)
+                                    }
+                                },
+                            ),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(DesignTokens.spacingMd),
+                    ) {
+                        AppRadioButton(
+                            selected = index == currentResolutionIndex,
+                            onClick = null,
+                        )
+                        Text(
+                            text = resolution.name,
+                            color = AppTheme.colors.primaryText,
+                            fontSize = 16.sp,
+                            modifier = Modifier.weight(1f),
+                        )
                     }
                 }
-            },
-            confirmButton = {
-                TextButton(onClick = { showDialog = false }) {
-                    Text(stringResource(Res.string.cancel))
-                }
-            },
-            modifier = Modifier.appDialogSize(),
-            properties = AppDialogSizes.properties(),
-            shape = DesignTokens.shapeDefault,
-            backgroundColor = AppTheme.colors.background,
-        )
+            }
+        }
     }
 }
 
@@ -922,12 +916,12 @@ private val VideoLockDockOffsetY: Dp =
     -(VideoCenterControlsHeight / 2 + DesignTokens.spacingLg + VideoLockToggleSize / 2)
 
 /**
- * 锁钮停靠位: 横向贴右侧 (边距同控制层的起始边距), 纵向见 [VideoLockDockOffsetY]。
+ * 锁钮停靠位: 横向贴左侧 (边距同控制层的起始边距), 纵向见 [VideoLockDockOffsetY]。
  * 控制层内的解锁钮与锁定态共用同一处, 避免点锁后图标跳位。
  */
 private fun BoxScope.videoLockDock(): Modifier = Modifier
-    .align(Alignment.CenterEnd)
-    .padding(end = DesignTokens.spacingLg)
+    .align(AbsoluteAlignment.CenterLeft)
+    .absolutePadding(left = DesignTokens.spacingLg)
     .offset(y = VideoLockDockOffsetY)
 
 /** 锁定/解锁钮 (原 app/desktop 两份完全相同的 private 实现, 收拢为共享实现)。 */
@@ -976,6 +970,8 @@ fun VideoPlayerHostContainer(
     controller: VideoPlayerController,
     screenModel: VideoPlayScreenModel,
     modifier: Modifier = Modifier,
+    // 进入小窗前复核 (两帧窗口内栈顶/前提变化时不再发起, 由调用方提供)
+    canRequestPictureInPicture: () -> Boolean = { true },
 ) {
     val uiState by screenModel.state.collectAsState()
     val gestureText by screenModel.gestureText.collectAsState()
@@ -994,7 +990,7 @@ fun VideoPlayerHostContainer(
     val pipEnterScope = rememberCoroutineScope()
     // 平台真实态只决定"此刻在不在小窗", 不参与请求期结算: 请求期由平台回传的结果结束
     // (见 [VideoPlayScreenModel.requestEnterPictureInPicture]), 取值没变也照样结束
-    val pipState = platform.rememberIsInPictureInPicture()
+    val pipState = platform.rememberIsInPictureInPicture(screenModel.controller)
     val isPip = pipState == true || pipEntering
     // 系统级全屏以平台真实态为准: 桌面真全屏由窗口决定 (ESC / 标题栏 / 原生控制条三条入口
     // 都会改窗口全屏), 页面自存副本必然分叉成"按一次 ESC 只退一半"; 全屏切换失败的平台上
@@ -1088,8 +1084,8 @@ fun VideoPlayerHostContainer(
             loadingIndicator = { VideoBufferingIndicator() },
         )
 
-        // 4. 控制层 (错误态不叠; 锁定态/画中画隐藏; 加载中也允许唤出 —— 小窗/分辨率线路
-        //    钮要在等装载时可用; 加载期 isBuffering 恒真, 自动隐藏计时照常运行, 5s 后仍会自动隐藏)
+        // 4. 控制层 (错误态不叠; 锁定态/画中画隐藏; 加载中也允许唤出 —— 小窗钮要在等装载时
+        //    可用; 加载期 isBuffering 恒真, 自动隐藏计时照常运行, 5s 后仍会自动隐藏)
         if (!uiState.isLocked && !isPip) {
             VideoControlsOverlay(
                 visible = uiState.controlsVisible && error == null,
@@ -1142,12 +1138,7 @@ fun VideoPlayerHostContainer(
                 // 先进"只有画面"的渲染态并等它落两帧, 再请求系统进入: 系统过渡用的就是那一
                 // 帧, 否则它拿到的是带标题栏与选集的整页界面, 收小窗时先露出那片亮色页底
                 onEnterPictureInPicture = {
-                    screenModel.onEnterPictureInPicture()
-                    pipEnterScope.launch {
-                        withFrameNanos { }
-                        withFrameNanos { }
-                        screenModel.requestEnterPictureInPicture()
-                    }
+                    screenModel.onEnterPictureInPicture(pipEnterScope, canRequestPictureInPicture)
                 },
                 modifier = Modifier.fillMaxSize(),
             )

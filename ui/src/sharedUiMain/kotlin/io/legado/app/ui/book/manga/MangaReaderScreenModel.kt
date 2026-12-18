@@ -4,23 +4,27 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import io.legado.app.constant.AppLog
 import io.legado.app.constant.PreferKey
+import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookChapter
 import io.legado.app.data.entities.BookProgress
 import io.legado.app.data.entities.BookSource
 import io.legado.app.data.entities.Bookmark
-import io.legado.app.help.book.changeSourceTo
 import io.legado.app.help.config.PreferenceProviders
+import io.legado.app.help.coroutine.IoDispatcher
 import io.legado.app.model.chapter.ChapterLoadState
 import io.legado.app.ui.book.manga.config.MangaColorFilterConfig
 import io.legado.app.ui.book.manga.config.MangaFooterConfig
 import io.legado.app.ui.book.manga.entities.BaseMangaPage
 import io.legado.app.ui.book.manga.entities.MangaCellState
+import io.legado.app.ui.book.manga.entities.MangaPage
 import io.legado.app.ui.book.read.ReadBookEvents
 import io.legado.app.ui.book.read.config.ClickActionConfig
 import io.legado.app.ui.book.read.page.provider.ChapterContentParserShared
 import io.legado.app.ui.book.read.page.readClickActionConfig
+import io.legado.app.ui.root.BookContentKey
 import io.legado.app.ui.root.BookRef
+import io.legado.app.ui.root.ChapterSelection
 import io.legado.app.ui.root.ScreenModel
 import io.legado.app.ui.root.screenModelScope
 import io.legado.app.utils.GSON
@@ -30,6 +34,8 @@ import io.legado.app.utils.fromJsonObject
 import io.legado.app.utils.systemCurrentTimeMillis
 import io.legado.app.utils.toJson
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -94,7 +100,7 @@ class MangaReaderScreenModel : ScreenModel {
         ): Boolean? = false
 
         /**
-         * 预加载图片到内存缓存 (对照 app 端 Coil3 memoryCachePolicy(WRITE_ONLY) 预载)。
+         * 预加载图片到内存缓存 (Coil3 端命中内存缓存直接返回, 未命中才取数解码并写缓存)。
          * 默认空实现: 不支持预载的平台照常按需加载。
          */
         suspend fun preloadImage(
@@ -138,7 +144,7 @@ class MangaReaderScreenModel : ScreenModel {
     }
 
     /**
-     * 漫画阅读配置快照: 直读 prefs (key 与默认值同 app 端 AppConfig 的漫画项)。
+     * 漫画阅读配置快照: 非按书项直读 prefs, 左右翻页由当前书阅读配置决定。
      * 每次求值都重读, 菜单改完立刻生效。
      */
     val readerConfig: MangaReaderConfig
@@ -146,9 +152,10 @@ class MangaReaderScreenModel : ScreenModel {
             val prefs = PreferenceProviders.get()
             return MangaReaderConfig(
                 hideMangaTitle = prefs.getBoolean(PreferKey.hideMangaTitle, false),
-                preDownloadNum = prefs.getInt(PreferKey.mangaPreDownloadNum, 10),
+                // 旧版可写入大于 30 的值, 读入时按运行时有效值收敛到 0..30; 0 表示不限制
+                preDownloadNum = prefs.getInt(PreferKey.mangaPreDownloadNum, 10).coerceIn(0, 30),
                 syncBookProgressPlus = prefs.getBoolean(PreferKey.syncBookProgressPlus, false),
-                horizontal = prefs.getBoolean(PreferKey.enableMangaHorizontalScroll, false),
+                horizontal = true,
                 autoPageSpeed = prefs.getInt(PreferKey.mangaAutoPageSpeed, 3),
                 grayEnabled = prefs.getBoolean(PreferKey.enableMangaGray, false),
                 colorFilterConfig = GSON.fromJsonObject<MangaColorFilterConfig>(
@@ -188,8 +195,11 @@ class MangaReaderScreenModel : ScreenModel {
     val state: StateFlow<MangaReaderUiState> = _state.asStateFlow()
     val currentBook: Book? get() = shared.book.value
 
-    /** 当前章节表 (供目录页经 IntentData 传递, 对照原版 chapterListData) */
+    private fun effectiveHorizontal(): Boolean = currentBook?.config?.mangaHorizontal ?: true
+
+    /** 当前章节表 (从 Session 发布的工作目录读取) */
     val chapterList: List<BookChapter> get() = shared.chapterList.value
+
     val currentChapter: BookChapter? get() = shared.durChapter.value
     val currentSource get() = shared.bookSource.value
     val platformRenderer: Platform? get() = platform
@@ -203,6 +213,10 @@ class MangaReaderScreenModel : ScreenModel {
     val systemTime: StateFlow<String> = _systemTime.asStateFlow()
 
     init {
+        // 引擎内初始/目录选章/换源施加完成后统一发一次性定位请求, 不在 UI 侧重复接一次。
+        shared.onPositionRequested = { index, page ->
+            requestJumpTo(index, page)
+        }
         // VM 状态流 → UiState 的增量合并。
         // 必须走 update{} 原子读改写: scope 是 Dispatchers.Default 线程池, 本收集器与
         // errorMsg/durChapterPos 两个收集器、以及 UI 线程的 dispatch() 直写并发操作同一个
@@ -215,8 +229,11 @@ class MangaReaderScreenModel : ScreenModel {
         combine(
             shared.book, shared.durChapter,
             combine(shared.mangaContent, shared.contentEpoch) { content, epoch -> content to epoch },
-            shared.durChapterIndex, shared.loadState,
-        ) { book, durChapter, (mangaContent, contentEpoch), durChapterIndex, loadState ->
+            shared.durChapterIndex,
+            combine(shared.loadState, shared.prevLoadState, shared.nextLoadState) { l, p, n ->
+                Triple(l, p, n)
+            },
+        ) { book, durChapter, (mangaContent, contentEpoch), durChapterIndex, (loadState, prevLoadState, nextLoadState) ->
             // VM 侧的值在发射时刻取好, 不留到 update{} 里读 (update 失败重试会重复读)
             val imageCount = shared.currentImageCount
             val chapterSize = shared.chapterSize
@@ -226,6 +243,10 @@ class MangaReaderScreenModel : ScreenModel {
             val items = mangaContent?.items?.filterIsInstance<BaseMangaPage>() ?: emptyList()
             val merge: (MangaReaderUiState) -> MangaReaderUiState = { cur ->
                 cur.copy(
+                    // 内容批次更换 (换书/换源/换代重载) 后旧中心快照失效: 清空回落共享进度显示
+                    centerPage = if (cur.contentBookUrl == mangaContent?.bookUrl.orEmpty() &&
+                        cur.contentGeneration == (mangaContent?.generation ?: 0)
+                    ) cur.centerPage else null,
                     bookName = book?.name ?: "",
                     chapterTitle = durChapter?.title ?: "",
                     items = items,
@@ -235,14 +256,32 @@ class MangaReaderScreenModel : ScreenModel {
                     currentPage = durChapterPos.coerceIn(0, (imageCount - 1).coerceAtLeast(0)),
                     pageCount = imageCount,
                     loadState = loadState,
+                    prevLoadState = prevLoadState,
+                    nextLoadState = nextLoadState,
                     hasReview = hasReview,
                     contentEpoch = contentEpoch,
                     contentBookUrl = mangaContent?.bookUrl.orEmpty(),
                     contentGeneration = mangaContent?.generation ?: 0,
+                    // 批次归属与 items 同一次 update 发布: 取图/保存用它们, 不读换源后的活字段
+                    contentBook = mangaContent?.book,
+                    contentSource = mangaContent?.source,
                 )
             }
             merge
         }.onEach { merge -> _state.update(merge) }.launchIn(scope)
+
+        // 按书翻页方向只随换书/换源同步; 不进上面的 combine —— combine 每次切章/内容/加载态
+        // 发射都触发, 与用户翻转并发时会用过期值覆盖 (update 重试重放捕获值); 书流同对象
+        // 不发射, 用户翻转也不会触发本收集器, 两条路径写同一离散值无竞争。
+        scope.launch {
+            shared.book.collect { book ->
+                val horizontal = book?.config?.mangaHorizontal ?: true
+                if (shared.config.horizontal != horizontal) {
+                    shared.config = shared.config.copy(horizontal = horizontal)
+                }
+                _state.update { it.copy(horizontal = horizontal) }
+            }
+        }
 
         // 章内页码/进度 → state: 独立增量写, 翻页 (durChapterPos 发射) 不覆盖
         // horizontal/positionRequest 等直写字段 (原 3 级 combine 链 stage-2 丢弃 stage-1 输出,
@@ -286,75 +325,156 @@ class MangaReaderScreenModel : ScreenModel {
     }
 
     /**
+     * 当前共享 owner 是否与期望一致 (只读: 仅读共享当前值, 不进锁/不递增 token/无 IO)。
+     * 供拖动定位 resolve 生效一刻核对真实当前 owner, 也供中心事件入口整条丢弃迟到事件。
+     */
+    fun isOwnerCurrent(owner: ChapterMoveOwner): Boolean =
+        shared.matchesOwner(owner)
+
+    /**
      * 居中页变化 (对照 app 端 ReadMangaActivity.initRenderLayer 的 onCenterItemChanged):
      * 跨到相邻章即切章, 同章则同步章内页码并触发预下载。
+     *
+     * [owner] 是事件产生帧同批冻结的渲染批次 owner; 先与实时共享状态核对, 不匹配
+     * (相邻切章不换代, 书/源/代际拦不住活动章已变的迟到事件) 整条丢弃: 显示快照/
+     * 页位/预下载/切章全不做。
      */
-    fun onCenterItemChanged(item: BaseMangaPage, reanchored: Boolean = false) {
-        val durIndex = shared.durChapterIndex.value
+    fun onCenterItemChanged(
+        item: BaseMangaPage,
+        reanchored: Boolean,
+        owner: ChapterMoveOwner,
+    ) {
+        if (!isOwnerCurrent(owner)) return
+        // 方向与同章判定用冻结的活动章, 不在回调后重读实时值冒充产生批次
+        val durIndex = owner.durChapterIndex
         // reanchored = items 重建后 LazyList 按 key 把视口锚回同一张图, 不是用户滚动:
-        // 据此跨章会把刚切到的章立刻拽回去 (章节点了不跳的病根)。但页码有效且必须同步 ——
-        // moveToNext/PrevChapter(toFirst=false) 不重置 durChapterPos, 跨章后靠这次上报归零,
-        // 吞掉它页脚会停在上一章的末页页码。
+        // 据此跨章会把刚切到的章立刻拽回去 (章节点了不跳的病根), 只同步同章页码与预下载
         if (reanchored) {
             if (durIndex == item.chapterIndex) {
-                shared.setDurChapterPos(item.index)
-                shared.curPageChanged()
+                if (item is MangaPage) {
+                    // 显示快照/预下载都在 owner 被同锁 setter 接受后提交, 拒绝零副作用
+                    if (shared.setDurChapterPos(item.index, owner)) {
+                        updateCenterPageDisplay(item)
+                        shared.curPageChanged()
+                    }
+                } else if (shared.isCurrentOwner(owner)) {
+                    clearStaleCenterPage(item)
+                    shared.curPageChanged()
+                }
             }
             return
         }
         when {
             durIndex < item.chapterIndex -> {
-                // 对照原版 ReadMangaActivity.onCenterItemChanged: 滚动切章直接
-                // moveToNextChapter (toFirst=false 不重置 durChapterPos, 不设 item.index——
-                // 原版同款; 滚动位置由渲染层保持, 进度 coerce 偏差与原版一致)
-                shared.moveToNextChapter()
+                // 滚动切章: 目标页随章切换一起写入 —— 中心 MangaPage 携带真实目标页,
+                // 中心是章节标题/卷页 (ReaderLoading) 时以新章首图 0 为目标页;
+                // 切章保存快照即目标章目标页, 页位置不被新章图数夹制。
+                // 显示状态在切章被接受 (或 owner 仍有效的边界拒绝) 后才提交
+                if (shared.moveToNextChapter(targetPos = if (item is MangaPage) item.index else 0, owner = owner) ||
+                    isOwnerCurrent(owner)
+                ) {
+                    commitCenterPage(item)
+                }
             }
 
             durIndex > item.chapterIndex -> {
-                shared.moveToPrevChapter()
+                if (shared.moveToPrevChapter(targetPos = if (item is MangaPage) item.index else 0, owner = owner) ||
+                    isOwnerCurrent(owner)
+                ) {
+                    commitCenterPage(item)
+                }
             }
 
             else -> {
-                shared.setDurChapterPos(item.index)
-                shared.curPageChanged()
+                if (item is MangaPage) {
+                    if (shared.setDurChapterPos(item.index, owner)) {
+                        updateCenterPageDisplay(item)
+                        shared.curPageChanged()
+                    }
+                } else if (shared.isCurrentOwner(owner)) {
+                    clearStaleCenterPage(item)
+                    shared.curPageChanged()
+                }
             }
         }
     }
 
-    /** SeekBar 拖动定位 (对照 app 端 skipToPage: 只更新章内页码, 列表定位在 Content 内完成) */
-    fun seekToPage(index: Int) {
-        shared.setDurChapterPos(index)
+    /** 中心条目被 owner 接受后提交显示状态: 图片页更新快照, 章节标题/卷页清异章快照。 */
+    private fun commitCenterPage(item: BaseMangaPage) {
+        if (item is MangaPage) {
+            updateCenterPageDisplay(item)
+        } else {
+            clearStaleCenterPage(item)
+        }
     }
 
-    /** 图片预加载执行体 (对照 app 端 Coil3 WRITE_ONLY 预载), 平台默认空实现 */
+    /** 清掉不属于当前中心章的旧显示快照, 页码回落活动阅读状态; 同章快照保留。 */
+    private fun clearStaleCenterPage(item: BaseMangaPage) {
+        _state.update { cur ->
+            if (cur.centerPage?.chapterIndex != item.chapterIndex) {
+                cur.copy(centerPage = null)
+            } else {
+                cur
+            }
+        }
+    }
+
+    /** 中心图片 → 显示快照 (进度百分比按该图所属章/页计算)。 */
+    private fun updateCenterPageDisplay(item: MangaPage) {
+        _state.update {
+            it.copy(
+                centerPage = MangaCenterPageSnapshot(
+                    chapterName = item.mChapterName,
+                    chapterIndex = item.chapterIndex,
+                    chapterSize = item.chapterSize,
+                    pageIndex = item.index,
+                    imageCount = item.imageCount,
+                    progressPercent = computeProgress(
+                        item.chapterIndex, item.chapterSize, item.index, item.imageCount
+                    ),
+                )
+            )
+        }
+    }
+
+    /**
+     * SeekBar 拖动定位 (对照 app 端 skipToPage: 列表定位在 Content 内完成)。
+     *
+     * 页位置写入交给 shared 的 owner 版本: 申请冻结身份作为 owner 同锁内核验并写入,
+     * 核验与写入原子; 活动状态已变/页号越界/位置未变均丢弃。
+     */
+    fun seekToPage(index: Int, owner: ChapterMoveOwner) {
+        shared.setDurChapterPos(index, owner)
+    }
+
+    /** 图片预加载执行体 (缓存未命中才取数解码写内存缓存), 平台默认空实现 */
     val preloadImage: (suspend (String, Book, BookSource?) -> Unit)?
         get() = platform?.let { p -> { url, book, source -> p.preloadImage(url, book, source) } }
 
     /**
-     * 整书换源落库 (对照原版 BaseReadViewModel.changeTo, 漫画沿用基类实现)。
-     *
-     * migrateTo 迁移进度/分组等字段 → 已在书架的书删旧插新 + 落目录 → 内存装载新源/目录。
-     * 守卫用 `!isNotShelf` (原版 inBookshelf 口径), 少了落库会出现书架重复书 + 进度丢失。
+     * 整书换源 (对照原版 BaseReadViewModel.changeTo): 进度迁移、事务、目录转绑与发布
+     * 全部由 Session 负责; 实际引擎切换跟随 Session state 的内容键变化。
      */
     fun changeTo(source: BookSource, newBook: Book, toc: List<BookChapter>) {
         scope.launch {
-            runCatching {
-                currentBook?.changeSourceTo(newBook, toc)
-                // 目录先进内存: 未入书架的书没落库, 少了这步会再回源拉一次目录
-                shared.onSourceChanged(newBook, toc, source)
-                // 换源后内容整体重建, 按迁移后的进度重新定位 (对照原版换源后回到原阅读位置)
-                requestCurrentPosition()
-            }.onFailure {
-                AppLog.put("换源失败\n$it", it, true)
-            }
+            runCatching { shared.changeSource(source, newBook, toc) }
+                .onFailure {
+                    currentCoroutineContext().ensureActive()
+                    AppLog.put("换源失败\n$it", it, true)
+                }
         }
     }
 
-    /** 切换横/纵向翻页 (对照 app 端 MangaMenuAction.HORIZONTAL_SCROLL) */
+    /** 切换当前书的横/纵向翻页, 默认左右翻页并随阅读配置按书保存。 */
     fun toggleHorizontal() {
-        val newHorizontal = togglePrefBoolean(PreferKey.enableMangaHorizontalScroll, false)
+        val book = currentBook ?: return
+        val newHorizontal = !book.config.mangaHorizontal
+        book.config.mangaHorizontal = newHorizontal
         _state.update { it.copy(horizontal = newHorizontal) }
         refreshSharedConfig()
+        scope.launch(IoDispatcher) {
+            AppDbProviders.get().bookDao.updateReadConfig(book.bookUrl, book.config)
+        }
     }
 
     /** 更新颜色滤镜配置并持久化 (对照 app 端 MangaColorFilterDialog.Callback.updateColorFilter) */
@@ -399,7 +519,7 @@ class MangaReaderScreenModel : ScreenModel {
         refreshSharedConfig()
     }
 
-    /** 设置预下载章节数并持久化 (对照 app 端 MangaMenuAction.PRE_DOWNLOAD_NUM) */
+    /** 设置页级图片预载数量并持久化 (0 不限制, 1..30 有限窗口) */
     fun setPreDownloadNum(num: Int) {
         PreferenceProviders.get().putInt(PreferKey.mangaPreDownloadNum, num)
         _state.update { it.copy(preDownloadNum = num) }
@@ -449,7 +569,7 @@ class MangaReaderScreenModel : ScreenModel {
 
     /** 菜单项切换后刷新 VM 的配置快照, 保证切章/重载 (hideMangaTitle/preDownloadNum 等) 读到新值。 */
     private fun refreshSharedConfig() {
-        shared.config = readerConfig
+        shared.config = readerConfig.copy(horizontal = effectiveHorizontal())
     }
 
     /** 构造当前阅读位置书签 (对照 ReadMangaActivity.addBookmark) */    fun buildBookmark(): Bookmark? {
@@ -522,33 +642,42 @@ class MangaReaderScreenModel : ScreenModel {
      * 内容层已消费定位请求 (对照官方 UI 事件口径: 消费后回报状态持有者清空, 否则下一轮内容
      * 重建会把视口拉回旧目标)。按 id 比对: 回报的是过期请求时不清新请求 (id 单调, 不复位)。
      */
+    // region 路由接纳 (MangaReaderRoute 唯一入口; 定位/提交一律按 Session 章址)
+    /** 路由当前已接纳书籍的冷恢复种子 (由引擎统一发布)。 */
+    val acceptedBookRef: StateFlow<BookRef?> get() = shared.acceptedBookRef
+
+    /** 首次已接纳过的模型在宿主重建后不重放旧路由定位。 */
+    val hasAcceptedRouteContent: Boolean get() = shared.hasAcceptedRouteContent
+
+    /**
+     * 路由目标接纳 (换内容/同书新定位/同书目录选章)。
+     *
+     * 实际装载、Session 绑定、目录提交与施加都在引擎内排队完成; 本层只转发本次点击
+     * 冻结的目录章址与位置, 不把目录页展示列表当作权威写回。
+     */
+    suspend fun acceptRouteContent(
+        book: BookRef,
+        key: BookContentKey,
+        chapterIndex: Int?,
+        chapterPos: Int?,
+        tocSelection: ChapterSelection?,
+    ) {
+        shared.acceptRouteContent(book, key, chapterIndex, chapterPos, tocSelection)
+    }
+
+    /** 页内目录/书签选章: 只交点击时冻结的章址与位置。 */
+    fun selectTocChapter(chapterUrl: String, position: Int) {
+        shared.selectTocChapter(chapterUrl, position)
+    }
+    // endregion
+
     fun onPositionRequestConsumed(request: MangaPositionRequest) {
         _state.update { it.withRequestReceipt(request) }
     }
 
     fun dispatch(event: MangaReaderUiEvent) {
         when (event) {
-            is MangaReaderUiEvent.Init -> {
-                // 对照 app 端 applyBookmarkPosition: chapterIndex>=0 时跳转到指定章节位置。
-                // 定位请求在初始化成功后才发: 此刻 shared.book 已是从库里装载的权威进度,
-                // 用路由快照 (BookRef) 的 dur 字段会因快照过期定到错章
-                shared.initData(
-                    book = event.book,
-                    overrideIndex = event.chapterIndex ?: -1,
-                    overridePos = event.chapterPos ?: 0,
-                    success = {
-                        val book = shared.book.value
-                        if (book != null) {
-                            requestJumpTo(book.durChapterIndex, abs(book.durChapterPos))
-                        }
-                    },
-                )
-            }
-            // toFirst=true: 对照 Activity 点击区域 action 3/4, 用户主动切章跳首页+显示 loading。
-            // 定位请求只在切章真的被接受后发: moveToNextChapter 按 simulatedChapterSize
-            // (模拟追读解锁上界) 判定, 与 chapterSize 无关 —— 先发请求再调用会让被拒绝的
-            // 切章仍执行定位, 出现“UI 越过解锁限制而 VM 仍在原章”的错位。
-            // 接受后回读 durChapterIndex: 请求与真正生效的那一章同源 (方法内同步更新)。
+            // toFirst=true: 用户主动切章回首图并显示 loading; 接受后才发定位请求。
             MangaReaderUiEvent.NextChapter -> {
                 if (shared.moveToNextChapter(true)) {
                     requestJumpTo(shared.durChapterIndex.value, 0)
@@ -561,25 +690,15 @@ class MangaReaderScreenModel : ScreenModel {
                 }
             }
 
-            is MangaReaderUiEvent.OpenChapter -> {
-                // 越界章号被 openChapter 拒绝时不发请求: 悬空请求会在下一批内容重建时
-                // 落到别的章上 (请求与书籍/内容批次同源的前提是它确实对应一次切章)
-                if (shared.openChapter(event.index, event.position)) {
-                    requestJumpTo(shared.durChapterIndex.value, shared.durChapterPos.value)
-                }
-            }
-            // 对照 app 端 tvRetry 点击: 先隐藏重试页再重新加载 (重载后回到原位置)
-            MangaReaderUiEvent.Retry -> {
-                requestCurrentPosition()
-                shared.loadOrUpContent()
-            }
-            // 刷新当前章: 删缓存后重载 (对照 app 端 MangaMenuAction.REFRESH)。
-            // 定位请求在重载边界 (openChapter 清空发布) 之后才发: 刷新目标是当前章, 请求若先发
-            // 会在异步清空前的旧批次上被立即消费, 新批次到达后反而无人定位。
+            // 错误重试: 目录/正文未就绪时重做本目标初始化, 否则回到当前位置补载。
+            MangaReaderUiEvent.Retry -> shared.retry()
+
+            // 刷新当前章: 删缓存后重载；定位请求在重载边界之后发出。
             MangaReaderUiEvent.Refresh -> currentBook?.let {
                 shared.refreshContentDur(it) { requestCurrentPosition() }
             }
-            // 换源回填: migrateTo + 落库 + 装载新源/目录 (对照原版 BaseReadViewModel.changeTo)
+
+            // 换源回填: 迁移/事务/转绑/发布由 Session 负责。
             is MangaReaderUiEvent.ChangeSource -> changeTo(event.source, event.book, event.toc)
         }
     }
@@ -659,6 +778,19 @@ internal fun MangaReaderUiState.withRequestReceipt(
 ): MangaReaderUiState =
     if (positionRequest?.id == receipt.id) copy(positionRequest = null) else this
 
+/** 当前中心图片的显示快照: 页脚/菜单页码以屏幕中心图片数据为显示源 (对照原版滚动回调直接读 MangaPage)。 */
+data class MangaCenterPageSnapshot(
+    val chapterName: String,
+    val chapterIndex: Int,
+    val chapterSize: Int,
+    /** 章内图片页索引 (0-based) */
+    val pageIndex: Int,
+    /** 章内图片总数 */
+    val imageCount: Int,
+    /** 按中心图片所属章/页算出的全书进度百分比 */
+    val progressPercent: String,
+)
+
 /** 漫画阅读页 UI 状态, 字段对齐 [MangaReaderScreenContent] 入参。 */
 data class MangaReaderUiState(
     val bookName: String = "",
@@ -671,6 +803,10 @@ data class MangaReaderUiState(
     val autoPageSpeed: Int = 0,
     /** 章节装载状态 (空闲/加载中/失败, 单一状态源: shared VM 的 loadState 直传) */
     val loadState: ChapterLoadState = ChapterLoadState.Idle,
+    /** 前一章装载状态 (非 Idle 时列表最前显示占位条) */
+    val prevLoadState: ChapterLoadState = ChapterLoadState.Idle,
+    /** 后一章装载状态 (非 Idle 时列表最后显示占位条) */
+    val nextLoadState: ChapterLoadState = ChapterLoadState.Idle,
     /** 一次性定位请求 (初始打开/菜单切章/目录选章/书签跳转/刷新/云进度/换源发出) */
     val positionRequest: MangaPositionRequest? = null,
     /** 已发出的最后一个请求 id (单调真源): 与 positionRequest 分开持有, 消费清空后不复位 */
@@ -679,17 +815,24 @@ data class MangaReaderUiState(
     val contentBookUrl: String = "",
     /** items 所属内容批次的装载代际 (同一快照): 请求只消费不早于自身代际的批次 */
     val contentGeneration: Int = 0,
+    /** items 所属内容批次的书籍 (同一快照): 取图/预载/保存都用它; 空批为 null */
+    val contentBook: Book? = null,
+    /** 与 [contentBook] 同批固定的书源 (同一快照); 空批为 null */
+    val contentSource: BookSource? = null,
     /** 内容重建身份号 (shared 每次发布新内容自增); 内容层用它判断"新内容到了, 该消费请求了" */
     val contentEpoch: Int = 0,
     val currentPage: Int = 0,
     val pageCount: Int = 0,
     val progressPercent: String = "0.0%",
+    /** 当前中心图片显示快照: 页脚/菜单页码显示源 (null 时页脚/菜单回落 currentPage/pageCount 等进度状态) */
+    val centerPage: MangaCenterPageSnapshot? = null,
     val colorFilterConfig: MangaColorFilterConfig = MangaColorFilterConfig(),
     val grayEnabled: Boolean = false,
     val footerConfig: MangaFooterConfig = MangaFooterConfig(),
     val hideMangaTitle: Boolean = false,
     val disablePageAnim: Boolean = false,
     val gifAutoNext: Boolean = false,
+    /** 页级图片预载数量: 0 不限制, 1..30 有限窗口 */
     val preDownloadNum: Int = 10,
     val hasReview: Boolean = false,
     val clickActionConfig: ClickActionConfig = ClickActionConfig(),
@@ -697,25 +840,11 @@ data class MangaReaderUiState(
 
 /** ScreenModel 可处理的 UI 事件 (平台相关回调如 onBack/onOpenToc 仍走 Route)。 */
 sealed interface MangaReaderUiEvent {
-    /**
-     * 初始化书籍 (Route 解析 BookRef.asBook() 后注入)。
-     *
-     * @param chapterIndex 书签跳转目标章节索引, null 表示不覆盖 (对应 app 端 intent chapterIndex 缺省)
-     * @param chapterPos 书签跳转目标章节位置, 仅 chapterIndex 非空时生效 (对应 app 端 intent chapterPos)
-     */
-    data class Init(
-        val book: BookRef,
-        val chapterIndex: Int? = null,
-        val chapterPos: Int? = null,
-    ) : MangaReaderUiEvent
-
     /** 下一章 */
     object NextChapter : MangaReaderUiEvent
 
     /** 上一章 */
     object PrevChapter : MangaReaderUiEvent
-    data class OpenChapter(val index: Int, val position: Int = 0) : MangaReaderUiEvent
-
     /** 错误重试 */
     object Retry : MangaReaderUiEvent
 

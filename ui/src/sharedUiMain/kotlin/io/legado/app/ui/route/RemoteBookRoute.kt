@@ -1,14 +1,17 @@
 package io.legado.app.ui.route
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import io.legado.app.constant.AppConst.DEFAULT_WEBDAV_ID
+import io.legado.app.constant.AppPattern.videoFileRegex
 import io.legado.app.constant.PreferKey
 import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.Book
@@ -19,8 +22,10 @@ import io.legado.app.help.config.LocalConfigKeys
 import io.legado.app.help.config.LocalConfigProviders
 import io.legado.app.help.config.LocalConfigShared
 import io.legado.app.help.config.PreferenceProviders
+import io.legado.app.help.toast.Toasters
 import io.legado.app.model.remote.RemoteBook
 import io.legado.app.ui.about.AppLogDialog
+import io.legado.app.ui.book.import.chooseMediaDirType
 import io.legado.app.ui.book.import.remote.RemoteBookScreen
 import io.legado.app.ui.book.import.remote.RemoteBookSort
 import io.legado.app.ui.book.import.remote.RemoteBookUiActions
@@ -30,23 +35,16 @@ import io.legado.app.ui.book.import.remote.ServerConfigDialog
 import io.legado.app.ui.book.import.remote.ServerConfigViewModelShared
 import io.legado.app.ui.book.import.remote.ServersDialog
 import io.legado.app.ui.book.import.remote.ServersViewModelShared
-import io.legado.app.ui.compose.component.AlertButton
-import io.legado.app.ui.compose.component.AppAlertDialog
 import io.legado.app.ui.compose.platform.AppBackHandler
 import io.legado.app.ui.root.AppNavigator
-import io.legado.app.ui.root.AppRoute
 import io.legado.app.ui.root.ImportStageDialog
 import io.legado.app.ui.root.RouteResults
 import io.legado.app.ui.root.rememberRouteVisibleState
 import io.legado.app.ui.root.RouteEntry
+import io.legado.app.ui.root.RouteEntryId
 import io.legado.app.ui.root.ScreenModelStore
-import io.legado.app.ui.root.toRouteRef
 import io.legado.app.ui.widget.dialog.HelpDialog
-import legado.ui.generated.resources.Res
-import legado.ui.generated.resources.no
-import legado.ui.generated.resources.ok
-import legado.ui.generated.resources.yes
-import org.jetbrains.compose.resources.stringResource
+import kotlinx.coroutines.launch
 
 /**
  * 远程书籍 shared 路由入口。
@@ -72,10 +70,12 @@ fun RemoteBookRoute(
     // 被别的页盖住/退后台只保留结果 (不抢当前页), 回到本页再交付; 真退出时模型 onCleared 清空。
     val pendingNavs by screenModel.pendingNavigation.collectAsState()
     val pageVisible by rememberRouteVisibleState()
+    // 本次导航压入的条目身份 → 它的源路径: 返回时按条目是否还在栈上来判定, 与导航本身同一身份
+    val pushedSourcePaths = remember { mutableStateMapOf<RouteEntryId, String>() }
     LaunchedEffect(pendingNavs, pageVisible) {
         if (!pageVisible) return@LaunchedEffect
-        pendingNavs.forEach { (navId, navRoute) ->
-            navigator.push(navRoute, RouteResults.READER)
+        pendingNavs.forEach { (navId, nav) ->
+            pushedSourcePaths[navigator.push(nav.route, RouteResults.READER)] = nav.sourcePath
             screenModel.consumeNavigation(navId)
         }
     }
@@ -86,9 +86,9 @@ fun RemoteBookRoute(
     val items by shared.items.collectAsState()
     val path by shared.currentPath.collectAsState()
     val loading by shared.isLoading.collectAsState()
+    val dirDepth by shared.dirDepth.collectAsState()
 
     var selected by remember { mutableStateOf<Set<RemoteBook>>(emptySet()) }
-    var refreshTick by remember { mutableStateOf(0) }
     var searchKey by remember { mutableStateOf("") }
     var sortKeyState by remember { mutableStateOf(RemoteBookSort.Default) }
 
@@ -96,7 +96,6 @@ fun RemoteBookRoute(
     var showServersDialog by remember { mutableStateOf(false) }
     var showWebDavHelp by remember { mutableStateOf(false) }
     var showLogDialog by remember { mutableStateOf(false) }
-    var reAddTarget by remember { mutableStateOf<RemoteBook?>(null) }
     var showServerConfigDialog by remember { mutableStateOf(false) }
     var editingServerId by remember { mutableStateOf<Long?>(null) }
 
@@ -121,6 +120,26 @@ fun RemoteBookRoute(
         shared.initData { shared.upPath() }
     }
 
+    // 返场 (从播放器/阅读页回来) 只重核刚打开的那一项: 不联网刷新列表, 也不常驻观察库
+    var everVisible by remember { mutableStateOf(false) }
+    LaunchedEffect(pageVisible) {
+        if (!pageVisible) return@LaunchedEffect
+        if (!everVisible) {
+            everVisible = true
+            return@LaunchedEffect
+        }
+        // 已出栈的导航即已返回: 取它自己的源路径重核, 多条待导航各按各的条目归还
+        val liveIds = navigator.backStack.value.mapTo(HashSet()) { it.id }
+        val returnedPaths = pushedSourcePaths.filterKeys { it !in liveIds }.values.toList()
+        pushedSourcePaths.keys.retainAll(liveIds)
+        returnedPaths.forEach { sourcePath ->
+            shared.recheckShelfStatus(sourcePath) { isOnShelf ->
+                // 只调整这一条: 已入架即摘掉它的勾选, 未入架保持原样, 其余条目与勾选都不动
+                if (isOnShelf) selected = selected.filterNot { it.path == sourcePath }.toSet()
+            }
+        }
+    }
+
     val emptyMsgVisible = items.isEmpty() && !loading
     fun isCheckable(item: RemoteBook): Boolean =
         !item.isUpDir && !item.isDir && !item.isOnBookShelf
@@ -138,10 +157,10 @@ fun RemoteBookRoute(
             shared.updateFilter(key)
         }
 
-        // 对照 app upPath: 清空选中 + 重新拉取当前目录
+        // 对照 app upPath: 清空选中 + 显式刷新当前目录 (绕过本页目录缓存)
         override fun onUpPath() {
             selected = emptySet()
-            shared.upPath()
+            shared.refresh()
         }
 
         // 对照 app sortCheck: 切换排序状态后 upPath 重新请求
@@ -177,11 +196,14 @@ fun RemoteBookRoute(
             selected = items.filter { isCheckable(it) }.toSet() - selected
         }
 
-        // 对照 app addSelectionToBookshelf: 导入完成后清空选中 + 刷新 tick
+        // 对照 app addSelectionToBookshelf: 导入完成后摘掉 VM 交还的选中项
         override fun onAddSelectionToBookshelf() {
-            shared.addSelectionToBookshelf(selected) {
-                selected = emptySet()
-                refreshTick++
+            shared.addSelectionToBookshelf(selected) { removePaths ->
+                // 只移除 VM 交还的路径 (它已按代次/来源/目录收敛), 不整片清空:
+                // 同目录期间新勾的别的条目、以及新目录的勾选都不会被旧批次清掉
+                if (removePaths.isNotEmpty()) {
+                    selected = selected.filterNot { it.path in removePaths }.toSet()
+                }
             }
         }
 
@@ -210,10 +232,54 @@ fun RemoteBookRoute(
             }
         }
 
-        // 对照 app onItemLongClick: 已上架书籍长按弹重新加入书架确认
+        // 长按: 已上架条目 (含视频) 进详情; 未上架视频仍直接播 (未入架临时书)
         override fun onItemLongClick(item: RemoteBook) {
-            if (!item.isUpDir && item.isOnBookShelf) {
-                reAddTarget = item
+            if (item.isUpDir) return
+            if (item.isDir) {
+                // 目录长按: 已导入则直接打开那本目录书; 未导入先选内容类型再导入
+                if (item.isOnBookShelf) {
+                    shared.startRead(item)
+                    return
+                }
+                scope.launch {
+                    val type = chooseMediaDirType(screenModel.importStages) ?: return@launch
+                    shared.importDirBook(item.path, type) { book ->
+                        if (book != null) {
+                            Toasters.get().toast("已导入目录书：${book.name}")
+                            shared.refresh()
+                        }
+                    }
+                }
+                return
+            }
+            // 已上架条目 (含视频) 长按进入原书详情; 未上架视频仍直接播临时书
+            if (item.isOnBookShelf) {
+                shared.openBookInfo(item) { book ->
+                    screenModel.openBookInfo(book, item.path)
+                }
+                return
+            }
+            if (item.filename.matches(videoFileRegex)) {
+                // 导航交本页待交机制, 不在此捕获 navigator
+                shared.playVideo(item) { book, sourcePath -> screenModel.openVideo(book, sourcePath) }
+            }
+        }
+
+        // 右上角菜单: 当前目录已导入则打开, 否则选类型后导入
+        override fun onImportCurrentDir() {
+            scope.launch {
+                val dirRef = shared.currentDirRef() ?: return@launch
+                if (shared.findDirBook(dirRef) != null) {
+                    shared.openDirBook(dirRef)
+                    return@launch
+                }
+                val type = chooseMediaDirType(screenModel.importStages) ?: return@launch
+                shared.importDirBook(dirRef, type) { book ->
+                    if (book != null) {
+                        Toasters.get().toast("已导入目录书：${book.name}")
+                        shared.refresh()
+                    }
+                }
             }
         }
     }
@@ -221,7 +287,6 @@ fun RemoteBookRoute(
     val state = RemoteBookUiState(
         items = items,
         selected = selected,
-        refreshTick = refreshTick,
         path = path,
         loading = loading,
         emptyMsgVisible = emptyMsgVisible,
@@ -234,6 +299,15 @@ fun RemoteBookRoute(
     // 对照原版 setupBackPress { goBackDir() }: 有上级目录时返回键逐级返回, 到根目录才退出页面
     val backStack by navigator.backStack.collectAsState()
     val isTopEntry = backStack.lastOrNull()?.id == entry.id
+    // 深度内返回只退上一级目录: 栈顶远程页存在目录深度时不让根层预览整页出栈
+    LaunchedEffect(pageVisible, isTopEntry, dirDepth) {
+        navigator.setPredictiveBackPreviewSuppressed(
+            entry.id, pageVisible && isTopEntry && dirDepth > 0,
+        )
+    }
+    DisposableEffect(entry.id) {
+        onDispose { navigator.setPredictiveBackPreviewSuppressed(entry.id, false) }
+    }
     AppBackHandler(enabled = isTopEntry && shared.dirList.isNotEmpty()) {
         shared.dirList.removeLastOrNull()
         selected = emptySet()
@@ -314,23 +388,5 @@ fun RemoteBookRoute(
     // 应用日志对话框 (对照 app showDialogFragment<AppLogDialog>)
     if (showLogDialog) {
         AppLogDialog(onDismiss = { showLogDialog = false })
-    }
-
-    // 重新加入书架确认框 (对照 app addToBookShelfAgain: 标题 R.string.sure, yesButton/noButton)
-    reAddTarget?.let { target ->
-        AppAlertDialog(
-            onDismissRequest = { reAddTarget = null },
-            title = stringResource(Res.string.ok),
-            message = "是否重新加入书架？",
-            okButton = AlertButton(
-                text = stringResource(Res.string.yes),
-                onClick = {
-                    shared.addSelectionToBookshelf(setOf(target)) {
-                        reAddTarget = null
-                    }
-                },
-            ),
-            cancelButton = AlertButton(text = stringResource(Res.string.no)),
-        )
     }
 }

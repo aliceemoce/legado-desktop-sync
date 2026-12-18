@@ -22,6 +22,7 @@ data class NowPlayingInfo(
     val coverUrl: String?,
     val isPlaying: Boolean,
     val isPaused: Boolean,
+    val isLoading: Boolean,
     val positionMs: Long,
     val durationMs: Long,
     val playbackRate: Float,
@@ -125,7 +126,6 @@ object SystemMediaControl {
      * 且 `ignoreAudioFocus` 时连系统焦点都不申请。
      */
     private val audioFocusHandler = AudioFocusHandler(
-        logTag = "Media",
         isPaused = { !isPlaying },
         // abandonFocus=true (永久丢失) 时顺带归还平台焦点/停音频会话, 对照 Android 的
         // `pauseSession(abandonFocus = true)`; 短暂丢失保留焦点以便 gain 后自动续播
@@ -196,7 +196,7 @@ object SystemMediaControl {
         val isPlaying = status == Status.PLAY
         val book = AudioPlayShared.book
         val lyric = publishedLyric
-        val chapterTitle = AudioPlayShared.durChapter?.title ?: ""
+        val chapterTitle = AudioPlayShared.durChapter?.title ?: AudioPlayShared.directTitle.orEmpty()
         sink?.sync(
             NowPlayingInfo(
                 // 开了车载歌词时标题就是当前歌词行 (车机/锁屏只有这一个文本通道),
@@ -206,7 +206,8 @@ object SystemMediaControl {
                 author = book?.author ?: "",
                 coverUrl = coverUrl ?: AudioPlayShared.durCoverUrl ?: book?.getDisplayCover(),
                 isPlaying = isPlaying,
-                isPaused = status == Status.PAUSE || status == Status.LOADING,
+                isPaused = status == Status.PAUSE,
+                isLoading = status == Status.LOADING,
                 positionMs = positionMs ?: AudioPlayShared.durChapterPos.toLong(),
                 durationMs = AudioPlayShared.durAudioSize.toLong(),
                 playbackRate = playbackRate,
@@ -241,6 +242,7 @@ object SystemMediaControl {
                 coverUrl = book?.getDisplayCover(),
                 isPlaying = isPlaying,
                 isPaused = !isPlaying,
+                isLoading = false,
                 positionMs = 0L,
                 durationMs = 0L,
                 playbackRate = 1f,
@@ -292,6 +294,16 @@ object SystemMediaControl {
      * @param positionMs [RemoteMediaCommand.Seek] 的目标位置
      */
     fun onRemoteCommand(command: RemoteMediaCommand, positionMs: Long = 0L) {
+        if (owner == Owner.Audio && AudioPlayShared.status == Status.LOADING) {
+            when (command) {
+                RemoteMediaCommand.Play -> return
+                RemoteMediaCommand.Pause, RemoteMediaCommand.TogglePlayPause -> {
+                    AudioPlayShared.pause()
+                    return
+                }
+                else -> Unit
+            }
+        }
         when (command) {
             RemoteMediaCommand.Play -> if (!isPlaying) togglePlayPause()
             RemoteMediaCommand.Pause -> if (isPlaying) togglePlayPause()
@@ -346,7 +358,7 @@ object SystemMediaControl {
             }
 
             owner == Owner.Audio -> when (AudioPlayShared.status) {
-                Status.PLAY -> AudioPlayShared.pause()
+                Status.PLAY, Status.LOADING -> AudioPlayShared.pause()
                 Status.PAUSE -> AudioPlayShared.resume()
                 // 停止态 (stopPlay / 切章): 对照原版通知 action 的 else 分支重新拉流
                 else -> AudioPlayShared.loadOrUpPlayUrl()

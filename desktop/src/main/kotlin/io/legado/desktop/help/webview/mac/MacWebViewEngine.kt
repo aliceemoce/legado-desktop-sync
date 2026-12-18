@@ -2,8 +2,12 @@ package io.legado.desktop.help.webview.mac
 
 import com.sun.jna.Callback
 import com.sun.jna.Pointer
+import eu.kanade.tachiyomi.network.interceptor.COOKIE_CLEARANCE
+import eu.kanade.tachiyomi.network.interceptor.clearanceValue
 import io.legado.app.constant.AppConst
 import io.legado.app.constant.AppLog
+import io.legado.app.utils.ignoreError
+import kotlinx.coroutines.CancellationException
 import io.legado.app.exception.NoStackTraceException
 import io.legado.app.help.getUserAgent
 import io.legado.app.help.http.WebViewSnifferScripts
@@ -26,15 +30,20 @@ import io.legado.desktop.help.webview.mac.ObjC.property
 import io.legado.desktop.help.webview.mac.ObjC.ptr
 import io.legado.desktop.help.webview.mac.ObjC.void
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.future.await
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.Cookie
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import java.awt.Toolkit
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
@@ -185,7 +194,7 @@ internal object MacWebViewEngine : DesktopWebViewEngineBase() {
         val deadline = System.currentTimeMillis() + AppConst.timeLimit
         while (System.currentTimeMillis() < deadline) {
             val body = session.evaluateJavascript(WebViewSnifferScripts.SNIFF_COLLECT_JS) ?: ""
-            runCatching {
+            ignoreError {
                 val urls = Json.parseToJsonElement(body).jsonArray
                 for (element in urls) {
                     val url = element.jsonPrimitive.contentOrNull ?: continue
@@ -214,22 +223,33 @@ internal object MacWebViewEngine : DesktopWebViewEngineBase() {
 
     /**
      * 无头 CF 挑战求解: 复用 runHtml 的注入/导航路径, 主循环改为原生 cookie 轮询
-     * (WKHTTPCookieStorage, 含 HttpOnly; MacSession.cookies 无 url 参数, 返回共享存储
-     * 全量串, 由 isSolved 按内容判定), 超时窗在本方法 withTimeout 保证
-     * (不受 fetch 的 AppConst.timeLimit 限制)。
+     * (WKHTTPCookieStorage, 含 HttpOnly); 引擎 cookie 库旧值作统一判定基线并定向清理,
+     * 读取/判定/删除均限定目标 url 实际范围 (域/路径/安全匹配), 超时窗在本方法
+     * withTimeout 保证 (不受 fetch 的 AppConst.timeLimit 限制)。
      */
     override suspend fun awaitChallengeCookies(
         url: String,
         headerMap: Map<String, String>?,
         delayTimeMs: Long,
         timeoutMs: Long,
+        cookieUrl: String,
         isSolved: (cookies: String) -> Boolean,
     ): String {
         if (!isAvailable()) throw NoStackTraceException("WKWebView 引擎不可用")
-        val session = CocoaLoop.await { MacSession.create(visible = false, sniff = false) }
-            ?: throw NoStackTraceException("WKWebView 会话创建失败")
+        // 会话创建与注入/轮询共享同一超时预算 (不额外提前 20s); 取消丢弃已创建句柄时由 finally 清理
+        val sessionHolder = arrayOfNulls<MacSession>(1)
+        var solvedCookies: String? = null
         try {
             return withTimeout<String>(timeoutMs) {
+                // 可取消创建: call 取消后迟到的会话立即 destroy, 不再发页面
+                val session = CocoaLoop.awaitCancellable(
+                    block = { MacSession.create(visible = false, sniff = false) },
+                    release = { CocoaLoop.post { it.destroy() } },
+                )?.also { sessionHolder[0] = it }
+                    ?: throw NoStackTraceException("WKWebView 会话创建失败")
+                // 统一判定基线 = 引擎 cookie 库该 url 的真实旧 cf_clearance, 读出即定向清理
+                val old = clearanceValue(session.cookies(cookieUrl, COOKIE_TIMEOUT_MS).orEmpty())
+                session.deleteCookies(COOKIE_CLEARANCE, cookieUrl, COOKIE_TIMEOUT_MS)
                 val request = WebViewFetchRequest(url = url, headerMap = headerMap, delayTime = delayTimeMs)
                 injectWebViewCookies(request.url, platformLabel) { domain, cookie ->
                     session.addCookies(domain, cookie, COOKIE_TIMEOUT_MS)
@@ -237,13 +257,31 @@ internal object MacWebViewEngine : DesktopWebViewEngineBase() {
                 CocoaLoop.await { session.start(request) }
                 while (true) {
                     delay(delayTimeMs)
-                    val cookies = session.cookies(COOKIE_TIMEOUT_MS) ?: continue
-                    if (isSolved(cookies)) return@withTimeout cookies
+                    val cookies = session.cookies(cookieUrl, COOKIE_TIMEOUT_MS) ?: continue
+                    val clearance = clearanceValue(cookies) ?: continue
+                    if (clearance != old && isSolved(cookies)) {
+                        coroutineContext.ensureActive()
+                        solvedCookies = cookies
+                        return@withTimeout cookies
+                    }
                 }
                 error("unreachable")
             }
         } finally {
-            CocoaLoop.post { session.destroy() }
+            // 失败/取消收尾: 先停导航, 未成功才清本轮凭证; NonCancellable 只包有界收尾,
+            // destroy 保证执行, 原始错误不吞; 创建前取消无句柄可清
+            withContext(NonCancellable) {
+                sessionHolder[0]?.let { session ->
+                    try {
+                        session.stopLoading()
+                        if (solvedCookies == null) {
+                            session.deleteCookies(COOKIE_CLEARANCE, cookieUrl, COOKIE_TIMEOUT_MS)
+                        }
+                    } finally {
+                        CocoaLoop.post { session.destroy() }
+                    }
+                }
+            }
         }
     }
 
@@ -284,8 +322,14 @@ internal class MacSession private constructor(
     /** 窗口关闭回调 (主线程)。 */
     var onClosed: (() -> Unit)? = null
 
-    /** delegate 强引用 (navigationDelegate 是 weak, 被 GC 后回调即断)。 */
+    /** 页面调用 window.close() 的回调 (主线程, 页面仍存活)。 */
+    var onPageCloseRequested: (() -> Unit)? = null
+
+    /** delegate 强引用 (navigationDelegate/UIDelegate 是 weak, 被 GC 后回调即断)。 */
     private lateinit var navDelegate: Pointer
+
+    /** UIDelegate 强引用 (window.close() 经 webViewDidClose: 回调)。 */
+    private lateinit var uiDelegate: Pointer
 
     /** 窗口 delegate 强引用 (同上)。 */
     private var windowDelegate: Pointer? = null
@@ -402,6 +446,14 @@ internal class MacSession private constructor(
                 }
                 void(webView, "setNavigationDelegate:", session.navDelegate)
 
+                session.uiDelegate = ObjC.newDelegateClass(
+                    "LegadoUiDelegate",
+                    listOf("webViewDidClose:" to "v@:@"),
+                ) { _, _, _ ->
+                    sessionRef.get()?.onPageCloseRequested?.invoke()
+                }
+                void(webView, "setUIDelegate:", session.uiDelegate)
+
                 if (visible) {
                     session.windowDelegate = ObjC.newDelegateClass(
                         "LegadoWindowDelegate",
@@ -415,7 +467,6 @@ internal class MacSession private constructor(
                 session
             }.onFailure { e ->
                 AppLog.put("WKWebView 会话创建失败", e)
-                null
             }.getOrNull()
         }
 
@@ -430,8 +481,8 @@ internal class MacSession private constructor(
 
     fun destroy() {
         // close 释放窗口; webView 由 alloc 持有需手动 release (ARC 手动模式)
-        runCatching { window?.let { void(it, "close") } }
-        runCatching { void(webView, "release") }
+        ignoreError { window?.let { void(it, "close") } }
+        ignoreError { void(webView, "release") }
     }
 
     // ==================== 加载 ====================
@@ -440,9 +491,12 @@ internal class MacSession private constructor(
         void(webView, "setCustomUserAgent:", ns(userAgent))
     }
 
-    /** 对应 app 端 load(): html 优先, 否则加载 url (带 headerMap)。主线程。 */
-    fun start(request: WebViewFetchRequest) {
-        setUserAgent(request.headerMap.getUserAgent())
+    /** 对应 app 端 load(): html 优先, 否则加载 url (带 headerMap); UA 用 [userAgent]。主线程。 */
+    fun start(
+        request: WebViewFetchRequest,
+        userAgent: String = request.headerMap.getUserAgent(),
+    ) {
+        setUserAgent(userAgent)
         val html = request.html
         when {
             !html.isNullOrEmpty() -> {
@@ -572,7 +626,19 @@ internal class MacSession private constructor(
     }
 
     /** 取全部 cookie, 拼 "k=v; k=v" (suspend)。 */
-    suspend fun cookies(timeoutMs: Long): String? {
+    suspend fun cookies(timeoutMs: Long): String? = readAllCookies(timeoutMs)
+
+    /** 取目标 [url] 实际范围内 cookie, 拼 "k=v; k=v" (域/路径/安全匹配, suspend)。 */
+    suspend fun cookies(url: String, timeoutMs: Long): String? {
+        val target = url.toHttpUrl()
+        return readAllCookies(timeoutMs) { nsCookieMatches(it, target) }
+    }
+
+    /**
+     * getAllCookies 读全库并按 [filter] 过滤 (null = 不过滤), 拼 "k=v; k=v";
+     * block 引用由回调出口自行释放 (超时后仍会触发的 ObjCBlock 不提前 free)。
+     */
+    private suspend fun readAllCookies(timeoutMs: Long, filter: ((Pointer) -> Boolean)? = null): String? {
         val store = cookieStore ?: return null
         val future = CompletableFuture<String?>()
         val holder = arrayOfNulls<ObjC.ObjCBlock>(1)
@@ -583,6 +649,7 @@ internal class MacSession private constructor(
                     val count = ObjC.arrayCount(cookies)
                     for (i in 0 until count) {
                         val cookie = ObjC.arrayObject(cookies, i) ?: continue
+                        if (filter != null && !filter(cookie)) continue
                         val name = fromId(ObjC.property(cookie, "name"))
                         val value = fromId(ObjC.property(cookie, "value"))
                         if (!name.isNullOrEmpty()) parts.add("$name=$value")
@@ -598,6 +665,79 @@ internal class MacSession private constructor(
             void(store, "getAllCookiesWithCompletionHandler:", block.pointer())
         }
         return withTimeoutOrNull(timeoutMs) { future.await() }
+    }
+
+    /** NSHTTPCookie 实际域/路径/安全属性映射 okhttp3.Cookie: 前导点 = domain 语义, 否则 host-only。 */
+    private fun nsCookieMatches(cookie: Pointer, url: okhttp3.HttpUrl): Boolean {
+        val name = fromId(ObjC.property(cookie, "name")) ?: return false
+        val value = fromId(ObjC.property(cookie, "value")) ?: return false
+        val domain = fromId(ObjC.property(cookie, "domain")) ?: return false
+        val path = fromId(ObjC.property(cookie, "path")) ?: return false
+        val builder = Cookie.Builder()
+            .name(name)
+            .value(value)
+            .path(path)
+        if (domain.startsWith(".")) builder.domain(domain.removePrefix(".")) else builder.hostOnlyDomain(domain)
+        if (ObjC.bool(cookie, "isSecure")) builder.secure()
+        return builder.build().matches(url)
+    }
+
+    /**
+     * 逐个删除目标 [url] 实际范围内名为 [name] 的 cookie
+     * (WKHTTPCookieStorage deleteCookie:completionHandler:, 公开老 API); 返回删除数 (suspend)。
+     */
+    suspend fun deleteCookies(name: String, url: String, timeoutMs: Long): Int {
+        val store = cookieStore ?: return 0
+        val targetUrl = url.toHttpUrl()
+        val deleted = CompletableFuture<Int>()
+        val holder = arrayOfNulls<ObjC.ObjCBlock>(1)
+        val block = ObjC.ObjCBlock(object : Callback {
+            fun invoke(block: Pointer, cookies: Pointer?): Pointer? {
+                val targets = ArrayList<Pointer>()
+                if (cookies != null) {
+                    val count = ObjC.arrayCount(cookies)
+                    for (i in 0 until count) {
+                        val cookie = ObjC.arrayObject(cookies, i) ?: continue
+                        val cookieName = fromId(ObjC.property(cookie, "name"))
+                        if (cookieName == name && nsCookieMatches(cookie, targetUrl)) {
+                            targets.add(cookie)
+                        }
+                    }
+                }
+                if (targets.isEmpty()) {
+                    deleted.complete(0)
+                    holder[0]?.dispose()
+                    return null
+                }
+                // 逐个 deleteCookie 并等 completion (系统在调用时持有 cookie 引用)
+                val done = java.util.concurrent.atomic.AtomicInteger(0)
+                targets.forEach { cookie ->
+                    val perHolder = arrayOfNulls<ObjC.ObjCBlock>(1)
+                    val perBlock = ObjC.ObjCBlock(object : Callback {
+                        fun invoke(block: Pointer): Pointer? {
+                            done.incrementAndGet()
+                            if (done.get() == targets.size) deleted.complete(targets.size)
+                            perHolder[0]?.dispose()
+                            return null
+                        }
+                    })
+                    perHolder[0] = perBlock
+                    void(store, "deleteCookie:completionHandler:", cookie, perBlock.pointer())
+                }
+                holder[0]?.dispose()
+                return null
+            }
+        })
+        holder[0] = block
+        CocoaLoop.post {
+            void(store, "getAllCookiesWithCompletionHandler:", block.pointer())
+        }
+        return withTimeout(timeoutMs) { deleted.await() }
+    }
+
+    /** 停止页面加载 (Cocoa 串行队列保证先于后续 cookie 操作执行)。 */
+    fun stopLoading() {
+        CocoaLoop.post { void(webView, "stopLoading") }
     }
 }
 
@@ -619,6 +759,17 @@ private class MacWindowHandle(
 
     @Volatile
     private var session: MacSession? = null
+
+    /** 应用一次窗口请求 (仅在本引擎 CocoaLoop 上直接执行): 标题、源菜单目标、UA 与内容均取自本份请求。 */
+    private fun applyWindowRequest(created: MacSession, load: WebViewWindowRequest) {
+        acceptRequest(load)
+        created.setWindowTitle(load.title)
+        created.toolbar?.updateSourceKey(load.cookieTag)
+        created.start(
+            WebViewFetchRequest(url = load.url, html = load.html, headerMap = load.headerMap),
+            userAgent = load.effectiveUserAgent,
+        )
+    }
 
     suspend fun open() {
         val created = CocoaLoop.await {
@@ -667,7 +818,7 @@ private class MacWindowHandle(
                 harvestWindowCookies(url, request.cookieTag) {
                     created.cookies(DesktopWebViewEngineBase.COOKIE_TIMEOUT_MS)
                 }
-                runCatching { request.onNavigated(url) }
+                ignoreError { request.onNavigated(url) }
                 val toolbar = created.toolbar
                 if (isLoginChecking()) {
                     // 对照 menu_ok isLogin 分支: reload 后下次导航完成即关窗
@@ -675,15 +826,21 @@ private class MacWindowHandle(
                 } else if (toolbar != null) {
                     onNavigationForHistory(url)
                     toolbar.setCanNavigate(canGoBackInHistory(), canGoForwardInHistory())
-                    val docTitle = created.propertyString("title")
-                    // 2026-08-06 去工具栏标题 (用户反馈多余): 仅同步 OS 窗口标题
-                    if (!docTitle.isNullOrBlank() && !docTitle.startsWith("http")) {
-                        created.setWindowTitle(docTitle)
+                    if (request.rssActions == null) {
+                        val docTitle = created.propertyString("title")
+                        // 非 RSS 窗口仅同步 OS 窗口标题; RSS 窗口标题是当前订阅名, 不被网页标题覆盖
+                        if (!docTitle.isNullOrBlank() && !docTitle.startsWith("http")) {
+                            created.setWindowTitle(docTitle)
+                        }
                     }
                 }
             }
             created.onClosed = { close() }
-            created.start(WebViewFetchRequest(url = request.url, html = request.html))
+            created.onPageCloseRequested = {
+                request.onPageCloseRequested?.invoke() ?: close()
+            }
+            // 初始加载: 本收尾已在 CocoaLoop 上, 直接应用当前窗口请求 (初始 UA 为请求的 effectiveUserAgent)
+            applyWindowRequest(created, request)
         }
     }
 
@@ -698,16 +855,29 @@ private class MacWindowHandle(
 
             ToolbarAction.FORWARD -> navigateHistory(back = false)
 
-            ToolbarAction.REFRESH -> target.reload()
+            ToolbarAction.REFRESH -> {
+                // RSS 窗口刷新钮: shared 侧发起一次明确加载 (结果经 loadContent 更新本窗口);
+                // 非 RSS 窗口保持引擎 reload (对照原版 menu_refresh → webView.reload(), 同 Windows/GTK)
+                val rss = request.rssActions
+                if (rss != null) {
+                    rss.onRefresh()
+                } else {
+                    target.reload()
+                }
+            }
 
             // 复制当前页 URL (对照原版 menu_copy_url, 与 Windows 引擎行为一致)
             ToolbarAction.COPY_URL -> {
                 val url = currentUrl ?: request.url
-                runCatching {
+                try {
                     java.awt.Toolkit.getDefaultToolkit().systemClipboard
                         .setContents(java.awt.datatransfer.StringSelection(url), null)
                     Toasters.get().toast("已复制 URL")
-                }.onFailure { AppLog.put("复制 URL 失败", it) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    AppLog.put("复制 URL 失败", e)
+                }
             }
 
             // 系统浏览器打开当前页 (对照原版 menu_open_in_browser)
@@ -784,6 +954,13 @@ private class MacWindowHandle(
     override fun reload() {
         val target = session ?: return
         CocoaLoop.post { target.reload() }
+    }
+
+    override fun loadContent(request: WebViewWindowRequest) {
+        // 在本引擎 loop 内取当前会话并应用; 窗口已关或会话未建出时不加载
+        CocoaLoop.post {
+            session?.let { created -> applyWindowRequest(created, request) }
+        }
     }
 
     override fun destroySession() {

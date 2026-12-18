@@ -1,28 +1,40 @@
 package io.legado.app.ui.book.read
 
 import io.legado.app.constant.AppLog
+import io.legado.app.constant.BookType
 import io.legado.app.constant.EventBus
+import io.legado.app.constant.PreferKey
 import io.legado.app.constant.Status
 import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.Book
 import io.legado.app.help.book.delBookCore
+import io.legado.app.help.book.isAudio
 import io.legado.app.help.book.isNotShelf
+import io.legado.app.help.book.isType
+import io.legado.app.help.config.PreferenceProviders
 import io.legado.app.help.media.RemoteMediaCommand
 import io.legado.app.help.media.SystemMediaControl
-import io.legado.app.model.ActiveReadAloudHostPorts
 import io.legado.app.model.ActiveReadBookRegistry
 import io.legado.app.model.AudioPlayCommanders
 import io.legado.app.model.AudioPlayShared
 import io.legado.app.model.ReadBookPlatforms
 import io.legado.app.model.ReadBookShared
+import io.legado.app.model.session.BookSession
+import io.legado.app.model.session.BookSessionStore
+import io.legado.app.model.session.sessionCopy
+import io.legado.app.help.coroutine.mainDispatcher
+import io.legado.app.ui.book.audio.HeadlessAudioPlay
 import io.legado.app.ui.root.AppNavigatorProviders
-import io.legado.app.ui.root.AppRoute
+import io.legado.app.ui.root.isAudioPage
 import io.legado.app.ui.root.screenModelScope
+import io.legado.app.ui.root.toRouteRef
 import io.legado.app.utils.postEvent
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlin.concurrent.Volatile
@@ -60,8 +72,7 @@ import kotlin.concurrent.Volatile
  * 同一条排版产物, 章节换章、位置回写、通知书名/书内 TTS 引擎设置也随实例一起到位。
  * 排版几何取 [ReadBookViewModelShared] 构造参数的默认值 (阅读页会按窗口视口覆盖它)。
  *
- * 会话收束时机: 装载失败 (下次按下重试)、注册表被别的实例接管 (阅读页打开)。
- * 不随朗读结束销毁 —— 与 app 端 `ReadBook` 单例同语义, 朗读停止后实例留在原地待命。
+ * 由阅读页接管、装载失败或朗读终止时释放，暂停期间保留当前书与章位。
  */
 object HeadlessReadAloud {
 
@@ -80,8 +91,8 @@ object HeadlessReadAloud {
     /**
      * 朗读快捷方式的共享入口 (对照原版 `MediaButtonReceiver.readAloud(context, isMediaKey = false)`)。
      *
-     * 分支顺序与上列原版逐条对齐, 平台相关的两处门槛 (`isMediaKey` 开关与
-     * `mediaButtonOnExit / activitySize()`) 只对媒体键成立, 快捷方式恒放行, 故不在此列。
+     * 分支顺序与上列原版逐条对齐; `readAloudByMediaButton` 开关只挡媒体键,
+     * 快捷方式恒放行, 故不在此列。
      * 朗读在跑时的暂停/继续交 [SystemMediaControl.onRemoteCommand] (朗读优先且连带切换有声书,
      * 与系统播控卡片、桌面任务栏媒体键同一份); 有声书的暂停/继续落到跨平台出口 [AudioPlayShared];
      * 都没有时交 [start]。
@@ -102,7 +113,7 @@ object HeadlessReadAloud {
             }
 
             // 音频页在栈顶: 交页面切换 (AudioPlayScreenModel 订阅 EventBus.MEDIA_BUTTON)
-            AppNavigatorProviders.getOrNull()?.currentRoute is AppRoute.AudioPlay ->
+            AppNavigatorProviders.getOrNull()?.currentRoute?.isAudioPage == true ->
                 postEvent(EventBus.MEDIA_BUTTON, true)
 
             // 阅读页在 / 都不在: 由 [start] 分流 (前者交页面, 后者无头起播)
@@ -111,7 +122,19 @@ object HeadlessReadAloud {
     }
 
     /**
-     * 无活动阅读页时的"直接朗读": 从最近阅读的书无头准备正文并起朗读。
+     * 按"最近媒体播放"记录解析起播书: 读偏好 + 按 URL 精确查书 + 书型过滤;
+     * 无记录/已删/不支持书型返回 null。
+     */
+    private suspend fun resolveLastMediaPlayBook(): Book? {
+        val bookUrl = PreferenceProviders.get()
+            .getStringOrNull(PreferKey.lastMediaPlayBookUrl)
+            ?.takeIf { it.isNotEmpty() } ?: return null
+        val book = AppDbProviders.get().bookDao.getBook(bookUrl) ?: return null
+        return if (book.isAudio || book.isType(BookType.text)) book else null
+    }
+
+    /**
+     * 无活动阅读页时的"直接起播": 按"最近媒体播放"记录选书 (起播请求入口记账)。
      *
      * 活动阅读实例已挂接 (阅读页开着) 时把按键交给它, 与原版 `LifecycleHelp.isExistActivity
      * (ReadBookActivity)` 分支同义 —— 不再造第二个实例。本对象自己的无头会话不算活动实例,
@@ -130,71 +153,152 @@ object HeadlessReadAloud {
             current.readBook.readAloud()
             return
         }
-        launchSession()
+        launchFromRecord()
     }
 
-    private fun launchSession(initialBook: Book? = null) {
+    /**
+     * 按"最近媒体播放"记录解析起播书: 有声书交 [HeadlessAudioPlay.start] 无头起播,
+     * 文本书走无头朗读装载; 其余书型/无记录/书已删不动作。
+     */
+    private fun launchFromRecord() {
+        val scope = screenModelScope("直接起播")
+        scope.launch {
+            val book = resolveLastMediaPlayBook() ?: return@launch
+            when {
+                book.isAudio -> HeadlessAudioPlay.start(book)
+                else -> withContext(mainDispatcher) {
+                    if (ActiveReadBookRegistry.current == null) launchSession(book)
+                }
+            }
+        }
+    }
+
+    /**
+     * 创建并登记无头会话 (构造即挂朗读端口, 与阅读页同一入口), 目录/正文装载在会话作用域
+     * 内完成; 排版未就绪则作废会话, 下次按下重试。
+     */
+    private fun launchSession(book: Book, resume: Boolean = false) {
+        val created = newSession()
+        // 独立绑定 (owner = 无头阅读对象): 直接起播没有现存会话, 由本次登记建轻量初值
+        val bound = BookSessionStore.bind(created.readBook, book.toRouteRef())
+        synchronized(lock) { session = created }
+        ActiveReadBookRegistry.attach(created.readBook)
+        armSessionWatch(created)
+        created.scope.launch { startLoadedSession(created, bound, seedBook = book.takeIf { resume }) }
+    }
+
+    private fun newSession(): Session {
         val scope = screenModelScope("无头朗读")
         val readBook = ReadBookShared()
-        // 构造即挂朗读端口 (ReadBookViewModelShared.init), 与阅读页同一入口
         val viewModel = ReadBookViewModelShared(readBook, scope)
-        val created = Session(scope, readBook, viewModel)
-        synchronized(lock) { session = created }
-        // 供朗读侧读"当前阅读实例": 书内 TTS 引擎设置、通知书名、Android 起播页号都读它
-        ActiveReadBookRegistry.attach(readBook)
-        scope.launch {
-            val book = initialBook ?: AppDbProviders.get().bookDao.lastReadBook()
-            if (book == null) {
-                close(created)
-                return@launch
-            }
-            readBook.loadBook(book)
-            val chapterIndex = readBook.durChapterIndexValue
-            // 与阅读页同一入口装载: 目录(内存/库/回源) → 正文(缓存/回源) → 处理 → 排版
-            viewModel.loadChapter(chapterIndex, keepScrollOffset = false)
-            // 排版就绪信号: 滑窗当前章被回填 (失败也回填, 内容是占位提示页)
-            val chapter = readBook.curTextChapter.first { it?.chapterIndex == chapterIndex }
-            val message = chapter?.pages?.firstOrNull()
-            if (chapter == null || message == null || message.isMsgPage) {
-                // 未就绪不强行开读 (对照原版 readAloud 对未完成章节直接返回),
-                // 会话作废以便下次按下重试
-                AppLog.put("直接朗读: ${book.name} 正文未就绪\n${message?.text.orEmpty()}")
-                close(created)
-                return@launch
-            }
-            readBook.readAloud()
+        return Session(scope, readBook, viewModel)
+    }
+
+    /**
+     * 会话装载与纯接纳: 目录/正文只由 BookSession 装载, 引擎接纳工作副本并挂 state 观察。
+     *
+     * @param seedBook 从阅读页接管时带的实时书 (进度优先于会话里可能落后的进度)
+     */
+    private suspend fun startLoadedSession(
+        created: Session,
+        bound: BookSession,
+        seedBook: Book?,
+    ) {
+        val loaded = try {
+            bound.ensureLoaded()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            // 装载失败: 作废本次无头会话 (下次按下重试), 不把半初始化状态留给朗读
+            AppLog.put("无头朗读装载失败\n${e.message}", e)
+            close(created)
+            return
         }
-        scope.launch {
+        withContext(mainDispatcher) {
+            created.viewModel.acceptLoadedSession(bound, loaded, isContentSwitch = seedBook != null)
+        }
+        if (seedBook != null) {
+            // 退出页面的实际进度是真实进度: 接管后覆盖会话里可能落后的进度字段
+            created.readBook.progressState {
+                created.readBook.bookValue?.let { target ->
+                    target.durChapterIndex = seedBook.durChapterIndex
+                    target.durChapterPos = seedBook.durChapterPos
+                    target.durChapterTitle = seedBook.durChapterTitle
+                }
+                created.readBook.durChapterIndexValue = seedBook.durChapterIndex
+                created.readBook.durChapterPosValue = seedBook.durChapterPos
+            }
+        }
+        loadAndStart(created, fromPage = seedBook != null)
+    }
+
+    /** 与阅读页同一入口装载当前章并起读; 排版未就绪不强行开读。 */
+    private suspend fun loadAndStart(created: Session, fromPage: Boolean) {
+        val readBook = created.readBook
+        val book = readBook.bookValue ?: return
+        val chapterIndex = readBook.durChapterIndexValue
+        // 与阅读页同一入口装载: 目录(会话) → 正文(缓存/回源) → 处理 → 排版
+        created.viewModel.loadForReadAloud(chapterIndex)
+        val chapter = readBook.curTextChapter.value?.takeIf { it.chapterIndex == chapterIndex }
+        val message = chapter?.pages?.firstOrNull()
+        if (chapter == null || message == null || message.isMsgPage) {
+            // 未就绪不强行开读 (对照原版 readAloud 对未完成章节直接返回)
+            AppLog.put("直接朗读: ${book.name} 正文未就绪\n${message?.text.orEmpty()}")
+            close(created)
+            return
+        }
+        val platform = ReadBookPlatforms.get()
+        if (fromPage && !platform.isReadAloudRun) return
+        readBook.readAloud(play = !fromPage || !platform.isReadAloudPause)
+    }
+
+    /** 阅读页接管或朗读停止后释放无头会话。 */
+    private fun armSessionWatch(created: Session) {
+        val readBook = created.readBook
+        created.scope.launch {
             // 阅读页接手 (注册表换成别的实例) 时收掉无头会话: 端口与状态都由页面提供
             ActiveReadBookRegistry.currentFlow.collect { current ->
                 if (current != null && current !== readBook) close(created)
             }
         }
-        scope.launch {
-            // 朗读结束后收掉临时书 (未入架) 的库残留: 页面在朗读活跃期退出时不再删它
-            // (那一刻删会把朗读正在读的章节从库里摘掉), 改由持有这本书的会话在朗读结束后按库里
-            // 最新状态判一次 —— 期间用户把它加进书架就不会误删。
-            ReadBookPlatforms.get().awaitReadAloudStopped()
-            val book = readBook.bookValue ?: return@launch
+        created.scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            // 快捷方式起播时服务尚未启动。先订阅播放事件，再通过平台状态等待真正停止。
+            val platform = ReadBookPlatforms.get()
+            if (!platform.isReadAloudRun) {
+                ReadBookEvents.aloudState.first { it == Status.PLAY || it == Status.PAUSE || it == Status.STOP }
+            }
+            platform.awaitReadAloudStopped()
             if (ActiveReadBookRegistry.current !== readBook) return@launch
-            val stored = AppDbProviders.get().bookDao.getBook(book.name, book.author) ?: return@launch
-            if (stored.isNotShelf) book.delBookCore()
+            try {
+                readBook.saveReadAwait()
+                val book = readBook.bookValue
+                if (book != null && book.isNotShelf) book.delBookCore()
+            } finally {
+                close(created)
+            }
         }
     }
 
     /**
      * 阅读页退出且朗读正在运行时调用: 把朗读的数据源交给无头会话。
      *
-     * 朗读的章节/位置端口来自阅读实例, 而页面实例随页面销毁; 会话用同一套装载通路按页面退出时的
-     * 内存状态 (书 + 进度) 重新装载并接管注册表与端口, 页面因此可以照常清理, 不必为朗读把它们保活。
+     * 朗读的章节/位置端口来自阅读实例, 而页面实例随页面销毁; 会话用同一套会话装载通路
+     * 按页面退出时的内存状态 (书 + 进度) 接管, 页面因此可以照常清理。
+     *
+     * 独立绑定: 页面 owner 释放前先让无头 owner 绑上同一内容会话, 会话活到最后一个 owner
+     * 释放, 页面不必为朗读保活。
      *
      * @return true 表示已交给会话 (临时书的库残留清理也随之交给它)
      */
     fun takeOverFromPage(source: ReadBookShared): Boolean {
-        val book = source.bookValue ?: return false
-        // 页面是当前注册实例: 先收掉可能存在的旧会话 (它的阅读页接管逻辑已失效), 再按页面状态重装
-        synchronized(lock) { session.also { session = null } }?.let { close(it) }
-        launchSession(book)
+        val seed = source.progressSnapshot {
+            source.bookValue?.sessionCopy()?.apply {
+                durChapterIndex = source.durChapterIndexValue
+                durChapterPos = source.durChapterPosValue
+            }
+        } ?: return false
+        synchronized(lock) { session }?.let(::close)
+        launchSession(seed, resume = true)
         return true
     }
 
@@ -211,7 +315,10 @@ object HeadlessReadAloud {
         synchronized(lock) { if (session === target) session = null }
         target.viewModel.cancelPreDownloadTask()
         ActiveReadBookRegistry.detach(target.readBook)
+        ActiveReadBookRegistry.detachViewModel(target.viewModel)
         target.viewModel.detachReadAloudPorts()
+        // 释放本会话的 owner 绑定: 会话活到最后一个 owner (页面/无头) 释放
+        BookSessionStore.release(target.readBook)
         target.scope.cancel()
     }
 }

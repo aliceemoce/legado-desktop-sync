@@ -32,33 +32,13 @@ fun normalizeJvmNativeArch(rawArch: String): String = when (val arch = rawArch.l
 // 对多 jar 同名 META-INF/services 只保留第一个 jar 的内容 (2026-08-18 最小实验证实 MainDispatcherFactory
 // 被覆盖为 TestMainDispatcherFactory), 官方逐 jar 输出无此问题。
 
-// CPF 的 root metadata 只发布 Android/iOS/OHOS 变体，Desktop JVM 继续使用同基线的
-// JetBrains 平台制品 (与 ui/build.gradle.kts 同款 resolutionStrategy 对齐);
-// 版本从 catalog 读取 (显式索引避免点分歧义), 禁止硬编码
-val isHarmonyMode = providers.gradleProperty("enableOhosTarget").getOrNull() == "true"
-// catalog 经 rootProject 的 VersionCatalogsExtension 访问 (与 build-logic 同款模式)
+// 非 ohos 配置的 CMP 版本回退已由根 build.gradle.kts 统一处理。
+// catalog 经 rootProject 的 VersionCatalogsExtension 访问 (与 build-logic 同款模式), 禁止硬编码。
 private val ohosCatalog =
     rootProject.extensions.getByType<VersionCatalogsExtension>().named("libs")
 
 private fun ohosVersion(key: String): String =
     ohosCatalog.findVersion(key).get().requiredVersion
-
-val activeComposeVersion =
-    if (isHarmonyMode) ohosVersion("composeMultiplatform-ohos") else ohosVersion("cmp")
-
-configurations.configureEach {
-    resolutionStrategy.eachDependency {
-        if (requested.group.startsWith("org.jetbrains.compose") &&
-            requested.version == activeComposeVersion
-        ) {
-            // CPF 基线 (如 1.9.2-0.5.0-25) 的 Desktop JVM 平台制品 = 主版本 (1.9.2)
-            // 仅鸿蒙模式真正生效 (CPF 版本带后缀 → 重写为主版本); 非鸿蒙模式下
-            // activeComposeVersion = 主版本 (如 1.11.1), useVersion 是同版本 no-op。
-            useVersion(activeComposeVersion.substringBefore("-"))
-            because("CPF does not publish Desktop JVM variants")
-        }
-    }
-}
 
 // KP6+: 安装类型由编译期参数控制 (用户裁决: 不靠 runtime/ 目录嗅探, 改 BuildConfig)
 // gradle property: -Plegado.installType=portable|installed|dev (默认 dev 保护开发流程)
@@ -120,13 +100,13 @@ tasks.named("compileKotlin").configure { dependsOn(generateInstallType) }
 // 版本单一来源 = libs.versions.toml 的 mediamp; 各平台工件的 SHA-1 按版本预置在此 —— 升 mediamp
 // 版本必须同时补新版本的五个校验值, 否则配置期直接报错 (比运行期下载失败早发现)。
 private val mediaRuntimeSha1ByRelease: Map<String, Map<String, String>> = mapOf(
-    // 值来源: Maven Central 上各平台 <artifact>-<version>.jar.sha1 (2026-09-15 实测与阿里镜像一致)
-    "0.3.0" to mapOf(
-        "windows-x64" to "77ba37f9ef80537dafbcdf3009802e839464943c",
-        "windows-arm64" to "684ebeac4a8a85d97e965ae7928e84f2198e0726",
-        "linux-x64" to "8e221ff2bb7b58957dbfd3b257e705539f078612",
-        "macos-x64" to "78ce63a55e433a1dc041d56d72f90829270c7380",
-        "macos-arm64" to "7ceb34bd7269baaf64dc1f304a9ef1a4ee5add2b",
+    // 值来源: Maven Central 上各平台 <artifact>-<version>.jar.sha1
+    "0.6.0" to mapOf(
+        "windows-x64" to "3a33b59fb56accad8d7f47a75f01266150af0631",
+        "windows-arm64" to "d6ac19e190f095638e8e475766a8afcf4707e2a1",
+        "linux-x64" to "ab659ca0007564c1933d8fe855a9863dbd7e4f67",
+        "macos-x64" to "935b2cf3d1dc12a5a848b2a9e4868db909a0e57f",
+        "macos-arm64" to "2c78e00b6fe39be52fd3968d58ee5b5646ca6ee9",
     ),
 )
 
@@ -184,6 +164,10 @@ dependencies {
     // JVM 的 Dispatchers.Main 由本 artifact 经 ServiceLoader 注册到 EDT, 缺失则 withContext(Main) 抛异常
     implementation(libs.kotlinx.coroutines.swing)
     implementation(libs.kotlinx.serialization.json)
+    implementation(libs.gson)
+    implementation(libs.json)
+    implementation(libs.nanohttpd.nanohttpd)
+    compileOnly("androidx.annotation:annotation:1.9.1")
     // Compose Multiplatform 桌面端 UI (桌面 swing 集成; shared 已用 compose.material, desktop 不引 md3)
     implementation(compose.desktop.currentOs)
     // Compose Multiplatform 资源运行时: 加载 shared/sharedIconResources/drawable/ 下的共享 vector XML 图标
@@ -260,12 +244,8 @@ dependencies {
     implementation(libs.hutool.crypto)
     // 本地书格式: PDF 渲染 (对照 app 端 PdfRenderer 语义)
     implementation(libs.pdfbox)
-    // 压缩包: 7z/tar/gz/bz2/xz (xz 库是 7z LZMA2 默认压缩方法的必需依赖, 非只为 .xz)
-    implementation(libs.commons.compress)
-    implementation(libs.xz)
-    // rar4/rar5 (junrar 8.x 已支持 RAR5); slf4j-nop 消 junrar 传递依赖的无绑定警告
-    implementation(libs.junrar)
-    implementation(libs.slf4j.nop)
+    // 媒体书封面: 读音频文件内嵌封面 (LGPL, 无传递依赖)
+    implementation(libs.jaudiotagger)
     // 内嵌浏览器引擎全部直调系统引擎 (Windows WebView2 / Linux webkit2gtk / macOS WKWebView),
     // 零随包 native。历史上 JavaFX WebView (OpenJFX 21 内嵌 2018 年 WebKit 606.1) 曾作为
     // 跨平台兜底, 因内核过老 (ES2017+ 缺失/无资源拦截/cookie 反射 hack) 达不到书源网页需求,
@@ -291,9 +271,7 @@ dependencies {
     // Compose UI 测试 (compose.desktop.uiTestJUnit4 已弃用转 error, 直接声明同版本坐标;
     // 版本跟 composeMultiplatform 走, 与插件展开值一致)
     testImplementation(
-        "org.jetbrains.compose.ui:ui-test-junit4:${
-            ohosVersion(if (isHarmonyMode) "composeMultiplatform-ohos" else "cmp")
-        }"
+        "org.jetbrains.compose.ui:ui-test-junit4:${ohosVersion("composeMultiplatform-jvm")}"
     )
 }
 
@@ -381,7 +359,7 @@ val desktopJavaHome = javaToolchains.launcherFor {
 // 注: 必须用 tasks.matching (惰性) —— compose 的 createRuntimeImage 在
 // compose.desktop.application{} 求值后才注册, tasks.named() 在此处会抛 Task not found。
 tasks.matching { it.name == "createRuntimeImage" }.configureEach {
-    runCatching {
+    try {
         val taskClass = javaClass
         // Kotlin internal 属性 getter 带模块名后缀 ($compose), 用前缀匹配兼容
         val getter = taskClass.methods.firstOrNull { it.name.startsWith("getCompressionLevel") }
@@ -398,8 +376,8 @@ tasks.matching { it.name == "createRuntimeImage" }.configureEach {
         // Property<*> 的 set 签名是 set(Nothing?) 无法传值, 按运行期擦除 cast 为 Property<Any>
         prop.set(zip)
         logger.lifecycle("[legado-desktop] jlink --compress=2 (zip) 已启用")
-    }.onFailure {
-        logger.warn("[legado-desktop] jlink --compress 设置失败(插件版本差异), 跳过: ${it.message}")
+    } catch (e: Throwable) {
+        logger.warn("[legado-desktop] jlink --compress 设置失败(插件版本差异), 跳过: ${e.message}")
     }
 
     // CDS 前置条件: jlink 必须保留 bin/java.exe。
@@ -409,21 +387,6 @@ tasks.matching { it.name == "createRuntimeImage" }.configureEach {
     // -Xshare:auto 全程空转 —— 注释里宣称的“启动期类加载时间降 20~40%”从未落地。
     // 代价: 产物 runtime 多 3 个 launcher —— 实测 java.exe 50296 + javaw.exe 50296 +
     // keytool.exe 24696 = 125,288B (0.12MB, 不是此前注释写的"量级 MB", 那数字夸大约 10 倍)。
-    // 刻意不用上方 compressionLevel 的 runCatching 静默降级: 拿不到这个属性 = CDS 又会静默失效,
-    // 必须当场构建失败。
-    run {
-        val getter = javaClass.methods.firstOrNull { it.name.startsWith("getStripNativeCommands") }
-            ?: error(
-                "AbstractJLinkTask.stripNativeCommands 不存在 (插件版本差异): CDS 归档将无法生成, " +
-                    "请同步更新本配置, 不得静默跳过"
-            )
-        @Suppress("UNCHECKED_CAST") // 同 compressionLevel: 运行期擦除后 cast 为 Property<Any>
-        val stripProp = getter.invoke(this) as Property<Any>
-        stripProp.set(false)
-        logger.lifecycle(
-            "[legado-desktop] jlink --strip-native-commands=false 已启用 (为 CDS 归档保留 bin/java)"
-        )
-    }
 }
 
 // KP6: 把 legado_quickjs native 库纳入 jpackage 产物 (便携版 / MSI 安装版)
@@ -576,22 +539,23 @@ private fun registerNativeBridgeTask(
             "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=" + outputDir.absolutePath,
         )
         logger.lifecycle("[$tag] cmake configure: ${configureCmd.joinToString(" ")}")
-        runCatching {
+        try {
             val cfg = ProcessBuilder(configureCmd).withToolchainPath().start()
             cfg.inputStream.bufferedReader().forEachLine { logger.lifecycle(it) }
             cfg.waitFor()
-            if (cfg.exitValue() != 0) return@runCatching
-            val build = ProcessBuilder(
-                listOf(cmake, "--build", buildDir.absolutePath, "--config", "Release")
-            ).withToolchainPath().start()
-            build.inputStream.bufferedReader().forEachLine { logger.lifecycle(it) }
-            build.waitFor()
-            if (build.exitValue() != 0) {
-                logger.warn("[$tag] cmake build failed (exit=${build.exitValue()}).")
-                outputDir.listFiles()?.forEach { it.delete() }
+            if (cfg.exitValue() == 0) {
+                val build = ProcessBuilder(
+                    listOf(cmake, "--build", buildDir.absolutePath, "--config", "Release")
+                ).withToolchainPath().start()
+                build.inputStream.bufferedReader().forEachLine { logger.lifecycle(it) }
+                build.waitFor()
+                if (build.exitValue() != 0) {
+                    logger.warn("[$tag] cmake build failed (exit=${build.exitValue()}).")
+                    outputDir.listFiles()?.forEach { it.delete() }
+                }
             }
-        }.onFailure {
-            logger.warn("[$tag] native build failed: ${it.message}")
+        } catch (e: Throwable) {
+            logger.warn("[$tag] native build failed: ${e.message}")
         }
     }
 }
@@ -831,7 +795,7 @@ compose.desktop {
         // 上根本不存在, 无意义。
         // native 库加载改走: appResourcesRootDir 纳入产物 + Main.kt 设
         // legado.quickjs.lib 系统属性 + Platform.kt 候选1 System.load 加载。
-        // 开发期 :desktop:run 通过 legado.quickjs.lib 指向按 os-arch 分层的 native 输出。
+        // 开发期 :desktop:run 由 Main.kt 从 resources.dir 定位, 无 dll 时回落 Platform.kt 候选3 找构建产物。
         jvmArgs += listOf(
             // 堆上限护栏: Xmx 只是上限不预占, 零常驻代价, 作用是防止长时运行堆无界膨胀
             "-Xmx768m",
@@ -923,6 +887,16 @@ compose.desktop {
             fileAssociation("video/x-msvideo", "avi", "AVI Video")
             fileAssociation("video/mp2t", "ts", "MPEG TS Video")
             fileAssociation("application/vnd.apple.mpegurl", "m3u8", "HLS Playlist")
+            // 音频文件关联 (让"打开方式"能把本地音频直接交给音频播放器): 扩展名与 shared
+            // AppPattern.audioFileRegex 逐一对应, 少一个就会出现"系统交给我们、自己不认"。
+            // 交给 Main.kt 的文件关联链 → shared FileAssociationDispatch 在 JSON/书籍正则之前
+            // 先判音频 (AudioDirect) → 直接 push 音频播放器直投态, 不建书不查书源。
+            // 描述一律 ASCII-only, 同上方 MSI 代码页 1252 硬约束。
+            fileAssociation("audio/mpeg", "mp3", "MP3 Audio")
+            fileAssociation("audio/mp4", "m4a", "M4A Audio")
+            fileAssociation("audio/aac", "aac", "AAC Audio")
+            fileAssociation("audio/flac", "flac", "FLAC Audio")
+            fileAssociation("audio/wav", "wav", "WAV Audio")
             // 应用图标 (从 Android ic_launcher 高清图转换生成): Windows ICO, Linux PNG
             // Windows MSI 专属配置
             windows {
@@ -1010,15 +984,6 @@ afterEvaluate {
         // 开发期 run 注入 debug 标志: 让 shared printStackTraceOnDebug 对齐 Android 的
         // BuildConfig.DEBUG 语义 (仅开发打栈); 打包产物不带该属性 = 静默
         if (this is JavaExec) {
-            val quickjsLibraryName = when {
-                OperatingSystem.current().isWindows -> "legado_quickjs.dll"
-                OperatingSystem.current().isMacOsX -> "liblegado_quickjs.dylib"
-                else -> "liblegado_quickjs.so"
-            }
-            systemProperty(
-                "legado.quickjs.lib",
-                quickjsNativeDir.resolve(quickjsLibraryName).absolutePath
-            )
             systemProperty("legado.debug", "true")
             // AppLog 的 write/debugPrint 走 desktopDebug 门控 (registerDesktopAppLogHost),
             // 开发期 run 一并打开, 否则 shared/desktop 的 AppLog.put 全部静默 (排查时误判"无异常")
@@ -1088,6 +1053,26 @@ afterEvaluate {
 // 本机实测: java -Xshare:dump 产出 runtime/bin/server/{classes.jsa, classes_nocoops.jsa},
 // 且 -Xlog:cds 确认“Opened archive ...”; java -version 中位耗时 218ms → 193ms (-Xshare:auto)。
 val cdsRuntimeImageDir = layout.buildDirectory.dir("compose/tmp/main/runtime").get().asFile
+
+// 【CMP 1.13 起 strip 设置必须放 afterEvaluate】(2026-12-18 实测): 插件 configurePackagingTasks
+// 在注册 createRuntimeImage 时会按 aot.mode 主动 set(stripNativeCommands), 覆盖 configureEach
+// 里的 set(false) —— 旧位置虽打印"已启用", 实际 jlink args 仍带 --strip-native-commands,
+// runtime/bin 没有 java.exe, CDS dump 必失败。afterEvaluate 在插件配置之后执行, 用 named
+// 追加配置 action 才能真正覆盖; 拿不到属性仍当场失败, 不静默降级。
+afterEvaluate {
+    tasks.named("createRuntimeImage") {
+        val getter = javaClass.methods.firstOrNull { it.name.startsWith("getStripNativeCommands") }
+            ?: error(
+                "AbstractJLinkTask.stripNativeCommands 不存在 (插件版本差异): CDS 归档将无法生成, " +
+                    "请同步更新本配置, 不得静默跳过"
+            )
+        @Suppress("UNCHECKED_CAST") // internal 属性 getter 擦除后 cast 为 Property<Any>
+        (getter.invoke(this) as Property<Any>).set(false)
+        logger.lifecycle(
+            "[legado-desktop] jlink --strip-native-commands=false 已启用 (为 CDS 归档保留 bin/java)"
+        )
+    }
+}
 
 val dumpCdsArchive = tasks.register("dumpCdsArchive") {
     group = "compose desktop distribution"

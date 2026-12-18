@@ -1,6 +1,7 @@
 package io.legado.app.help.book
 
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import io.legado.app.App
@@ -17,7 +18,6 @@ import io.legado.app.help.writeTextAtomically
 import io.legado.app.utils.ArchiveUtils
 import io.legado.app.utils.FileUtils
 import io.legado.app.utils.SvgUtils
-import io.legado.app.utils.exists
 import io.legado.app.utils.externalFiles
 import io.legado.app.utils.getFile
 import io.legado.app.utils.isContentScheme
@@ -196,13 +196,9 @@ object BookHelp {
                 return null
             }
             val webDavUrl = book.getRemoteUrl()!!
-            val webdav = kotlin.runCatching {
-                io.legado.app.lib.webdav.WebDav.fromPath(webDavUrl)
-            }.getOrElse {
-                io.legado.app.help.AppWebDav.authorization?.let { auth ->
-                    io.legado.app.lib.webdav.WebDav(webDavUrl, auth)
-                } ?: throw io.legado.app.lib.webdav.WebDavException("Unexpected defaultBookWebDav")
-            }
+            // 带 serverID 的路径按该服务器解析 (失败原样抛出); 只有无 serverID 才回落默认配置
+            val webdav = io.legado.app.help.AppWebDavShared.webDavForPath(webDavUrl)
+                ?: throw io.legado.app.lib.webdav.WebDavException("Unexpected defaultBookWebDav")
             val size = kotlinx.coroutines.runBlocking { webdav.getWebDavFile()?.size } ?: 0L
             val storageManager =
                 App.instance.getSystemService(android.os.storage.StorageManager::class.java)
@@ -238,6 +234,23 @@ object BookHelp {
         return fileNames
     }
 
+    /** 书籍章节缓存目录 (正文/媒体本体/歌词同目录)。 */
+    fun getCacheDirectory(book: Book): String =
+        downloadDir.getFile(cacheFolderName, book.getFolderName()).absolutePath
+
+    /** 缓存文件的播放器可用引用 (`file://` 绝对路径, 不要求已存在)。 */
+    fun getCacheFileUri(book: Book, fileName: String): String =
+        Uri.fromFile(getCacheFile(book, fileName)).toString()
+
+    /** 同目录重命名缓存文件; 源不存在、目标已存在或改名失败返回 false。 */
+    fun renameCacheFile(book: Book, oldFileName: String, newFileName: String): Boolean {
+        val oldFile = getCacheFile(book, oldFileName)
+        if (!oldFile.isFile) return false
+        val newFile = getCacheFile(book, newFileName)
+        if (newFile.exists()) return false
+        return oldFile.renameTo(newFile)
+    }
+
     /**
      * 书籍缓存目录下按文件名取文件 (`.nr` 标记等), 供 [AndroidBookStorage] 的 cache-file 原语委托。
      */
@@ -256,18 +269,10 @@ object BookHelp {
     }
 
     /**
-     * 检测该章节是否下载
+     * 检测该章节是否已缓存, 委托 [AndroidBookStorage.hasContent] 统一判定。
      */
     fun hasContent(book: Book, bookChapter: BookChapter): Boolean {
-        return if (BookHelpShared.shouldSkipHasContent(book, bookChapter)) {
-            true
-        } else {
-            downloadDir.exists(
-                cacheFolderName,
-                book.getFolderName(),
-                bookChapter.getFileName()
-            )
-        }
+        return AndroidBookStorage.hasContent(book, bookChapter)
     }
 
     internal fun checkImage(bytes: ByteArray): Boolean {
@@ -289,15 +294,11 @@ object BookHelp {
     }
 
     /**
-     * 删除章节内容
+     * 删除章节内容 (正文 + 线上音视频书的媒体本体与歌词), 逻辑下沉
+     * [BookHelpShared.delChapterCache]。
      */
     fun delContent(book: Book, bookChapter: BookChapter) {
-        FileUtils.createFileIfNotExist(
-            downloadDir,
-            cacheFolderName,
-            book.getFolderName(),
-            bookChapter.getFileName()
-        ).delete()
+        BookHelpShared.delChapterCache(book, bookChapter)
     }
 
     /**

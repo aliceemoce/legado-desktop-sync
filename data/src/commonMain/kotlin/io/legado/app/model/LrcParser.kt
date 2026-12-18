@@ -82,8 +82,9 @@ class Lrc(val lines: List<LrcLine>, val raw: String? = null) {
  * - 第 0 个元素:每个时间戳行作为新条目加入 (time -> text), 无时间戳的行作为 (-1, line) 加入(显示在最前)
  * - 后续元素:按时间戳对齐后把文本以换行附加到已有条目上(用于多语种叠加,常见于网易云双语歌词)
  *
- * 叠加取时间最接近的一行, 不要求时间戳逐位相等: 各份歌词来自不同请求, 精度可以不同
- * (QQ 音乐逐字歌词精确到毫秒, 它的译文只到 10 毫秒), 逐位相等会让这些译文整段丢失。
+ * 叠加落在时间上紧随译文之后、落后不到 10 毫秒的那一行上, 不要求时间戳逐位相等: 各份歌词
+ * 来自不同请求, 精度可以不同 (QQ 音乐逐字歌词精确到毫秒, 它的译文只到 10 毫秒), 逐位相等
+ * 会让这些译文整段丢失; 译文比那一行更晚则不叠加。
  *
  * 时间戳支持 [mm:ss] 与 [mm:ss.fff], 行首可以有多个时间戳共用同一句 (`[00:12.00][01:30.00]副歌`);
  * 行内 `<mm:ss.fff>` 字标签 (Enhanced LRC) 拆进 [LrcLine.words], 正文里的标签一并剥掉;
@@ -113,6 +114,8 @@ object LrcParser {
             }
         }
         lines.sortBy { it.timeMs }
+        // 首份 LRC 里同一时间戳的重复行归并成一条, 先归并再叠加多语种
+        if (!mainIsQrc) lines.mergeSameTime()
         // 后续歌词只把文本叠加到已有条目上(多语种), 不引入新时间戳。
         // 每份自己识别格式: 逐字歌词的译文常常也是逐字格式, 按纯 LRC 读会整段丢掉
         for (i in 1 until content.size) {
@@ -173,6 +176,26 @@ object LrcParser {
         return lines
     }
 
+    /**
+     * 首份 LRC 里同一时间戳的重复行归并成一条: 逐字采样沿用该时间戳第一次出现的行,
+     * 正文按原始出现顺序换行拼接。排序后同刻行相邻; -1 是无时间戳行, 不属于同刻, 不归并。
+     */
+    private fun MutableList<LrcLine>.mergeSameTime() {
+        var keep = 0
+        for (index in indices) {
+            val line = this[index]
+            if (keep > 0) {
+                val prev = this[keep - 1]
+                if (prev.timeMs >= 0 && prev.timeMs == line.timeMs) {
+                    this[keep - 1] = prev.copy(text = prev.text + "\n" + line.text)
+                    continue
+                }
+            }
+            this[keep++] = line
+        }
+        while (size > keep) removeAt(lastIndex)
+    }
+
     /** 把时间轴转成逐行 LRC: 多语种叠加在同一时间戳上的几行拆成独立行, 系统侧按行读。 */
     private fun List<LrcLine>.toLrcText(): String =
         filter { it.timeMs >= 0 }
@@ -194,10 +217,12 @@ object LrcParser {
      * 实测 QQ 音乐: 逐字歌词时间戳精确到毫秒 (`[00:09.551]`), 译文只到 10 毫秒 (`[00:09.55]`,
      * 是逐字时间戳截断到 10 毫秒的值), 两者差 0~9 毫秒 —— 逐位相等会让译文整段丢失。
      * 同一首歌相邻两句间隔 552 毫秒起, 10 毫秒的偏差远够不着邻句。
+     *
+     * 只容忍译文更早的一侧: 截断只会把译文时间戳往小里取, 译文更晚说明两者不是同一句。
      */
     private const val MERGE_TICK_MS = 10
 
-    /** 把 [text] 以换行追加到时间最接近的条目上; 偏差超过 [MERGE_TICK_MS] 就丢弃, 只有首份歌词能引入新条目。 */
+    /** 把 [text] 以换行追加到时间上紧随译文、落后不到 [MERGE_TICK_MS] 的条目上; 没有就丢弃, 只有首份歌词能引入新条目。 */
     private fun MutableList<LrcLine>.mergeAt(timeMs: Int, text: String) {
         val index = mergeIndexAt(timeMs)
         if (index < 0) return
@@ -205,7 +230,7 @@ object LrcParser {
         this[index] = line.copy(text = "${line.text}\n$text")
     }
 
-    /** 偏差在 [MERGE_TICK_MS] 内且时间最接近的行下标; 没有这样的行返回 -1。 */
+    /** 首个不早于译文、落后不到 [MERGE_TICK_MS] 的行下标; 没有这样的行返回 -1。 */
     private fun List<LrcLine>.mergeIndexAt(timeMs: Int): Int {
         var low = 0
         var high = size
@@ -213,10 +238,9 @@ object LrcParser {
             val mid = (low + high) ushr 1
             if (this[mid].timeMs < timeMs) low = mid + 1 else high = mid
         }
-        // 二分停在首个不早于目标的条目上, 最近的一定是它或它前一行
-        return (low - 1..low).filter { i ->
-            i in indices && kotlin.math.abs(this[i].timeMs - timeMs) < MERGE_TICK_MS
-        }.minByOrNull { i -> kotlin.math.abs(this[i].timeMs - timeMs) } ?: -1
+        // 二分停在首个不早于译文的行上, 更晚的行只会更远, 所以只判这一行
+        val earliest = getOrNull(low) ?: return -1
+        return if (earliest.timeMs - timeMs < MERGE_TICK_MS) low else -1
     }
 
     /**

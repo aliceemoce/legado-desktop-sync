@@ -48,3 +48,6 @@ replay_pid*.log
 # 本地便携版构建产物与本地 Gradle 分发包（体积大，不入库）
 /dist/
 /gradle/wrapper/gradle-9.6.0-bin.zip
+# 兼容包构建产物
+compat-pack/
+__pycache__/

@@ -4,9 +4,12 @@ import androidx.compose.runtime.mutableStateListOf
 import io.legado.app.constant.AppLog
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookChapter
+import io.legado.app.help.book.BookHelpShared
 import io.legado.app.help.book.BookStorageProviders
 import io.legado.app.help.coroutine.IoDispatcher
 import io.legado.app.help.coroutine.mainDispatcher
+import io.legado.app.model.session.BookSessionStore
+import io.legado.app.ui.root.BookContentKey
 import io.legado.app.ui.root.ScreenModel
 import io.legado.app.ui.root.screenModelScope
 import kotlinx.coroutines.CancellationException
@@ -80,7 +83,7 @@ class SearchContentScreenModel(
      * @param searchResultList 路由参数携带的已有搜索结果，用于恢复列表。
      * @param position 当前选中结果索引。
      * @param searchWord 当前搜索词。
-     * @param book 当前书籍 (阅读页全文搜索入口经 BookRef 传入; null 回落 IntentData.book)。
+     * @param book 阅读页经 BookRef 传入的书籍种子。
      */
     fun init(
         searchResultList: List<SearchResult>?,
@@ -99,13 +102,17 @@ class SearchContentScreenModel(
         )
     }
 
-    /** SAVE_CONTENT 事件处理: 更新 cacheChapterNames (observeEvent 留 Activity) */
+    /** SAVE_CONTENT 事件处理: 按当前会话身份匹配并更新 cacheChapterNames (observeEvent 留 Activity) */
     fun onSaveContent(book: Book, chapter: BookChapter) {
-        shared.book?.bookUrl?.let { bookUrl ->
-            if (book.bookUrl == bookUrl) {
-                shared.cacheChapterNames.add(chapter.getFileName())
-            }
-        }
+        val currentState = BookSessionStore.current(shared)?.current ?: return
+        if (!currentState.inBookshelf) return
+        if (BookContentKey(book.bookUrl, book.origin) != currentState.key) return
+        if (book.name != currentState.book.name &&
+            BookHelpShared.shouldUpdateCacheFolder(currentState.book, book)
+        ) return
+        val currentChapter = currentState.chapters.getOrNull(chapter.index)
+        if (currentChapter != null && currentChapter.url != chapter.url) return
+        shared.cacheChapterNames.add(chapter.getFileName())
     }
 
     private fun initSearchResultList(list: List<SearchResult>?, position: Int) {
@@ -243,6 +250,7 @@ class SearchContentScreenModel(
     override fun onCleared() {
         searchJob?.cancel()
         initJob?.cancel()
+        BookSessionStore.release(shared)
         scope.cancel()
     }
 }

@@ -1,5 +1,6 @@
 package io.legado.app
 
+import android.app.ActivityManager
 import android.app.Application
 import android.app.Notification
 import android.app.NotificationChannel
@@ -9,6 +10,7 @@ import android.content.pm.ActivityInfo
 import android.content.pm.ApplicationInfo
 import android.content.res.Configuration
 import android.os.Build
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import io.legado.app.base.AppContextWrapper
 import io.legado.app.constant.AppConst
@@ -55,6 +57,7 @@ import io.legado.app.lib.theme.MonetColorExtract
 import io.legado.app.help.coroutine.Coroutine
 import io.legado.app.help.coroutine.registerAndroidDebugState
 import io.legado.app.help.file.registerAndroidAppFilesDir
+import io.legado.app.help.file.registerAndroidFileDownloader
 import io.legado.app.help.http.Cronet
 import io.legado.app.help.http.ObsoleteUrlFactory
 import io.legado.app.help.http.okHttpClient
@@ -93,8 +96,11 @@ import io.legado.app.model.script.JsEngines
 import io.legado.app.model.script.registerAndroidJsEngines
 import io.legado.app.model.webBook.registerAndroidBookInfoRefresher
 import io.legado.app.help.tvbox.AndroidTvBoxHostPlatform
+import io.legado.app.help.tvbox.AndroidTvBoxRuntime
 import io.legado.app.help.tvbox.AndroidTvBoxSniffer
 import io.legado.app.help.registerComposeResourceBytesProvider
+import io.legado.app.help.compat.AndroidCompatPackPlatform
+import io.legado.app.help.compat.CompatPacks
 import io.legado.app.help.tvbox.TvBoxPlatforms
 import io.legado.app.help.tvbox.TvBoxSniffPlatforms
 import io.legado.app.model.tvbox.TvBoxManager
@@ -138,6 +144,7 @@ class App : Application() {
     }
 
     private lateinit var oldConfig: Configuration
+    private val nodeProcess by lazy(::isTvBoxNodeProcess)
 
     override fun onCreate() {
         super.onCreate()
@@ -147,6 +154,10 @@ class App : Application() {
         // WebView 内核的 UI 线程初始化改成 ASYNC 分片 (见 configureWebViewStartUpMode)。
         // 必须排在任何 WebView API 之前 (全进程一次生效, 须在任何 WebView 访问前)
         configureWebViewStartUpMode(this)
+        if (nodeProcess) {
+            AndroidTvBoxRuntime.initializeNodeProcess(this)
+            return
+        }
         // Android-KMP library 不生成 BuildConfig，由宿主注入 ApplicationInfo 可调试状态。
         registerAndroidDebugState(this)
         // 注册 shared 模块的 ApplicationContext, 供 commonMain 的 stringRes(resId) 使用
@@ -164,6 +175,7 @@ class App : Application() {
         // content scheme 路径返回 null (PFD 获取失败, EpubFile 记录错误日志)
         registerEpubApplicationContext(this)
         registerAndroidAppFilesDir(instance)
+        CompatPacks.register(AndroidCompatPackPlatform(this))
         // 注册真实屏幕尺寸 context (含状态栏的全屏, 供壁纸/启动图烘焙取全屏比例; 与内容区
         // ScreenInfoProvider 语义不同, 见 AndroidRealScreen 注释)
         registerAndroidRealScreen(instance)
@@ -214,9 +226,9 @@ class App : Application() {
         // 注册 AppUpdateEnvironment (平台/版本号/渠道/ABI), 供 shared AppUpdateManager 检查更新;
         // 关于页入口以 AppUpdateManager.isAvailable() 为 gate, 不注册就不显示"检查更新"
         registerAndroidAppUpdate()
-        // 注册 CronetProvider (桥接 app 端 Cronet object 与 AppConfig.isCronet);
+        // 注册 CronetProvider (桥接 app 端 Cronet object; 开关由拦截器入口按请求读取);
         // 须在 registerAndroidWebBookProviders 之前 (OkHttpClientProviders 注册后,
-        // shared okHttpClient 首次 lazy 初始化会读 CronetProviders.get())
+        // shared okHttpClient 首次创建会读 CronetProviders.get())
         registerAndroidCronetProvider()
         // 注册 CookieStoreProvider, 让 shared 端业务层能跨平台调用 app 端 CookieStore/CookieManager;
         // 须同步注册 (放后台协程会被同批并行块中的网络请求抢先消费,
@@ -226,6 +238,9 @@ class App : Application() {
         // 须在 CookieStoreProvider 之后 (bridge 通过 CookieStoreProviders.get() 间接访问存储)
         registerSharedCookieJarBridge()
         registerAndroidWebBookProviders()
+        // 注册书籍缓存媒体本体的文件下载器 (commonMain FileDownloaders);
+        // 复用上一步注册的 OkHttpClientProviders 网络栈, 与系统 DownloadManager 下载通道无关
+        registerAndroidFileDownloader()
         // TVBox 影视源宿主: 平台钩子 (jar 类加载/上下文) 与网页嗅探 (WebView)
         // 先注册, 再幂等 init (重载已持久化配置 + 注册 TVBox 取数委派; 与漫画/视频插件
         // 委派并列, 各实现身份互斥, 与注册顺序无关)
@@ -239,8 +254,7 @@ class App : Application() {
         // 依赖 OkHttpClientProviders (上一步 registerAndroidWebBookProviders 已注册),
         // ImageLoader 内部 lazy 构建故注册本身不触发网络栈初始化
         registerAndroidBookImageLoader(instance)
-        // JsExtensions 压缩方法 (getZip/Rar/7zByteArrayContent 等) 走 ArchiveProviders,
-        // app 端委托 ArchiveUtils/LibArchiveUtils (libarchive 全格式)
+        // 脚本 ZIP 方法使用共享 ZIP provider。
         ArchiveProviders.register(AndroidArchiveProvider)
         // Coil3 批 2: 设置 SingletonImageLoader.Factory, 让 app 端 AsyncImage / imageView.load 默认走
         // fetcher 层注册防盗链 header 注入 + 共享 OkHttpClient 的 ImageLoader;
@@ -294,7 +308,8 @@ class App : Application() {
         // app 端通过 callback 把下载完成事件回放到活动阅读实例)
         CacheBook.registerCallback()
         registerAndroidPreferenceProvider()
-        // 莫奈取色自动跟随:开关仍开着则冷启动补挂壁纸颜色监听 (只挂监听不派生, 8 键已持久化);
+        // 莫奈取色开关: 开着则冷启动补挂壁纸颜色监听, 并按当前壁纸校正派生色层
+        // (应用不在运行期间换过壁纸时派生色仍是旧壁纸的);
         // 必须在 registerAndroidPreferenceProvider 之后 (恢复判定读跟随开关 pref)
         MonetColorExtract.restoreListenerIfNeeded(this)
         // 手动改色出口: 主题定制对话框提交色值前通知安卓拆掉跟随机关 (桌面/iOS/鸿蒙无该机制, 不注册)
@@ -350,13 +365,15 @@ class App : Application() {
             if (AppConfig.isCronet) {
                 Cronet.preDownload(null)
                 // 尝试初始化 GMS Cronet Provider
-                runCatching {
+                try {
                     val installer =
                         Class.forName("com.google.android.gms.net.CronetProviderInstaller")
                     installer.getMethod("installWithSharedLibrary", Context::class.java)
                         .invoke(null, this@App)
-                }.onFailure {
-                    LogUtils.d("App", "GMS Cronet not available: ${it.message}")
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    LogUtils.d("App", "GMS Cronet not available: ${e.message}")
                 }
             }
             // 注册 CookieStoreProvider / CookieJarBridge 已上移 onCreate 同步段 (见前文)
@@ -389,12 +406,25 @@ class App : Application() {
         }
     }
 
+    @Suppress("DEPRECATION")
+    private fun isTvBoxNodeProcess(): Boolean {
+        val processName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            Application.getProcessName()
+        } else {
+            (getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).runningAppProcesses
+                ?.firstOrNull { it.pid == android.os.Process.myPid() }
+                ?.processName
+        }
+        return processName == "$packageName:node"
+    }
+
     override fun attachBaseContext(base: Context) {
         super.attachBaseContext(AppContextWrapper.wrap(base))
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        if (nodeProcess) return
         val diff = newConfig.diff(oldConfig)
         if ((diff and ActivityInfo.CONFIG_UI_MODE) != 0) {
             applyDayNight(this)
@@ -488,10 +518,12 @@ class App : Application() {
 
     private fun initQuickJs() {
         // 触发 JS 引擎初始化, 提前加载 native 动态库并预编译 bootstrap bytecode
-        runCatching {
+        try {
             JsEngines.get().createStandaloneScope().close()
-        }.onFailure {
-            LogUtils.d("App", "initQuickJs prewarm failed: ${it.message}")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            LogUtils.d("App", "initQuickJs prewarm failed: ${e.message}")
         }
         // 原生崩溃捕获 (NDK/JNI 信号的 POSIX 信号): native 库已在上方加载完毕, 此刻装才安全。
         // 与 Java 异常捕获 (CrashHandler) 落同一日志目录, 两类日志靠文件名前缀区分

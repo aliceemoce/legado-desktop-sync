@@ -126,8 +126,9 @@ enum class AudioPlaySidePanelKind { TOC, REVIEW }
  * @param progress 位置/缓冲/时长子状态 (只有进度区在这一层订阅, 心跳不牵动整页重组)
  * @param durationMs 总时长 ms
  * @param bufferMs 缓冲进度 ms
- * @param isPlaying 播放中 (回显播放/暂停钮)
- * @param loading 加载中 (回显 CircularProgressIndicator)
+ * @param isPlaying 真正播放中 (仅 PLAY, 供歌词/背景等展示)
+ * @param canPause 按钮可暂停 (PLAY 或 LOADING)
+ * @param loading 显示加载等待圈 (loading 或 LOADING 状态)
  * @param playMode 播放模式 (回显播放模式钮图标)
  * @param prevEnabled 上一章钮可用
  * @param nextEnabled 下一章钮可用
@@ -163,6 +164,7 @@ fun AudioPlayScreenContent(
     speed: Float,
     progress: StateFlow<AudioPlayProgress>,
     isPlaying: Boolean,
+    canPause: Boolean,
     loading: Boolean,
     playMode: AudioPlayShared.PlayMode,
     prevEnabled: Boolean,
@@ -201,6 +203,8 @@ fun AudioPlayScreenContent(
     sidePanelSlot: @Composable (AudioPlaySidePanelKind) -> Unit = {},
     /** 点击左侧内容区空白处时回调 (右侧面板打开时点击外部关闭, 对话框语义; null=不监听)。 */
     onTapOutsideSidePanel: (() -> Unit)? = null,
+    /** 目录按钮是否显示 (外部直投音频无目录) */
+    showToc: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     // 宽屏面板动画: 滑入位移 + 左侧挤压同步 (E-Ink 一律 snap 无动画, 项目惯例)
@@ -384,7 +388,7 @@ fun AudioPlayScreenContent(
                 onSeek = onSeek,
             )
             PlayMenu(
-                isPlaying = isPlaying,
+                canPause = canPause,
                 loading = loading,
                 playMode = playMode,
                 timerMinute = timerMinute,
@@ -397,6 +401,7 @@ fun AudioPlayScreenContent(
                 onNext = onNext,
                 onChangePlayMode = onChangePlayMode,
                 onOpenToc = onOpenToc,
+                showToc = showToc,
                 onSetTimer = onSetTimer,
                 onSetSpeed = onSetSpeed,
                 timerDialogSlot = timerDialogSlot,
@@ -510,21 +515,45 @@ private fun AudioPlayOverflowMenu(actions: AudioPlayOverflowActions) {
                 dismiss()
                 actions.onCopyAudioUrl()
             }
-            AudioOverflowItem("set_source_variable") {
-                dismiss()
-                actions.onSetSourceVariable()
+            if (!actions.isDirect) {
+                AudioOverflowItem("set_source_variable") {
+                    dismiss()
+                    actions.onSetSourceVariable()
+                }
+                AudioOverflowItem("set_book_variable") {
+                    dismiss()
+                    actions.onSetBookVariable()
+                }
+                AudioOverflowItem("edit_book_source") {
+                    dismiss()
+                    actions.onEditBookSource()
+                }
+                actions.onPickLrc?.let { pick ->
+                    AudioOverflowItem("audio_pick_lrc") {
+                        dismiss()
+                        pick()
+                    }
+                }
+                AudioOverflowItem("bookmark_add") {
+                    dismiss()
+                    actions.onAddBookmark()
+                }
             }
-            AudioOverflowItem("set_book_variable") {
-                dismiss()
-                actions.onSetBookVariable()
-            }
-            AudioOverflowItem("edit_book_source") {
-                dismiss()
-                actions.onEditBookSource()
-            }
-            AudioOverflowItem("bookmark_add") {
-                dismiss()
-                actions.onAddBookmark()
+            if (actions.showLyricOverlayToggle) {
+                DropdownMenuItem(onClick = { dismiss(); actions.onToggleLyricOverlay() }) {
+                    Text(
+                        rememberString("audio_lyric_overlay"),
+                        color = AppTheme.colors.primaryText,
+                        modifier = Modifier.weight(1f),
+                    )
+                    AppMenuCheckbox(checked = actions.lyricOverlayEnabled)
+                }
+                if (actions.onOpenLyricOverlayStyle != null) {
+                    AudioOverflowItem("audio_lyric_overlay_style") {
+                        dismiss()
+                        actions.onOpenLyricOverlayStyle.invoke()
+                    }
+                }
             }
             if (actions.showGlowToggle) {
                 DropdownMenuItem(onClick = { dismiss(); actions.onToggleGlow() }) {
@@ -712,7 +741,7 @@ private fun ProgressRow(
 
 @Composable
 private fun PlayMenu(
-    isPlaying: Boolean,
+    canPause: Boolean,
     loading: Boolean,
     playMode: AudioPlayShared.PlayMode,
     timerMinute: Int,
@@ -725,6 +754,7 @@ private fun PlayMenu(
     onNext: () -> Unit,
     onChangePlayMode: () -> Unit,
     onOpenToc: () -> Unit,
+    showToc: Boolean = true,
     onSetTimer: (Int) -> Unit,
     onSetSpeed: (Float) -> Unit,
     timerDialogSlot: @Composable (initial: Int, onProgressChanged: (Int) -> Unit, onDismiss: () -> Unit) -> Unit,
@@ -782,7 +812,7 @@ private fun PlayMenu(
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
-                    painter = rememberPainter(if (isPlaying) "ic_pause_24dp" else "ic_play_24dp"),
+                    painter = rememberPainter(if (canPause) "ic_pause_24dp" else "ic_play_24dp"),
                     contentDescription = stringResource(Res.string.audio_play),
                     tint = Color.Black,
                     modifier = Modifier.size(24.dp),
@@ -811,10 +841,12 @@ private fun PlayMenu(
         ) { onChangePlayMode() }
         Spacer(Modifier.weight(1f))
         // 目录
-        PlayMenuButton(
-            iconKey = "ic_chapter_list",
-            contentDescription = stringResource(Res.string.chapter_list),
-        ) { onOpenToc() }
+        if (showToc) {
+            PlayMenuButton(
+                iconKey = "ic_chapter_list",
+                contentDescription = stringResource(Res.string.chapter_list),
+            ) { onOpenToc() }
+        }
     }
 }
 

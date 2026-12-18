@@ -1,22 +1,18 @@
 package io.legado.app.model.rss
 
-import io.legado.app.constant.AppConst
 import io.legado.app.constant.AppLog
-import io.legado.app.constant.BookType
 import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookChapter
 import io.legado.app.data.entities.BookSource
-import io.legado.app.help.getUserAgent
-import io.legado.app.help.book.addType
-import io.legado.app.help.book.isNotShelf
+import io.legado.app.help.book.BookChapterLoader
+import io.legado.app.help.book.BookHelpShared
 import io.legado.app.help.book.toggleBookshelfCore
+import io.legado.app.help.getUserAgent
 import io.legado.app.model.analyzeRule.AnalyzeUrlFactories
 import io.legado.app.model.rss.RssHelp.clHtml
 import io.legado.app.model.rss.RssHelp.loadRssContent
 import io.legado.app.model.script.runScriptWithContext
-import io.legado.app.model.webBook.WebBook
-import io.legado.app.ui.book.read.fetchChapterListFromSource
 import io.legado.app.utils.NetworkUtils
 import kotlinx.coroutines.currentCoroutineContext
 
@@ -76,35 +72,70 @@ object RssHelp {
     }
 
     /**
-     * 取消收藏 (对照 app 端 BaseReadViewModel.delBook: 删章节 + 删书 + 标记 notShelf)。
+     * 取消收藏 (对照 app 端 BaseReadViewModel.delBook): 经四端共用的 [toggleBookshelfCore]
+     * 在书址目录写锁内一次事务删除本书行与目录, 成功后才通知会话 (shelfChanged),
+     * 不在此分步写库; 传可写副本, 不改会话只读书籍状态。
      */
     suspend fun removeFromBookshelf(book: Book) {
-        appDb.bookChapterDao.delByBook(book.bookUrl)
-        appDb.bookDao.delete(book)
-        book.addType(BookType.notShelf)
+        check(book.toggleBookshelfCore(inBookshelf = true) != false) { "书籍已移除或归属已改变" }
     }
 
     /**
-     * 拉取 RSS 文章正文。
+     * 一次明确的文章加载动作 (页面接受用户操作时确定, 见
+     * [io.legado.app.ui.rss.ReadRssViewModelShared.loadContent])。
+     *
+     * @param book 本篇所属订阅 (页面现行书快照)
+     * @param chapter 用户选中的真实文章; null = 尚未确定, 由本次请求的完整目录快照按当前进度取章
+     * @param chapters 当次已接纳的完整目录快照 (未带时向会话回补一次), 目标章与下一章地址共用这一份
+     * @param refresh 手动刷新 (先清当前篇正文缓存再重新获取; 对照文本书当前章重载已有行为)
+     * @param saveSelectionProgress 选篇进度保存回调 (是否真正落库由选篇自己的待保存事实决定;
+     *   在解析出源/章之后、正文开始之前调用, 同选篇的刷新不再重复保存)
+     * @param loadId 加载身份 (每次明确加载动作唯一, 平台 WebView 以它判定是否实际执行加载)
+     */
+    class RssLoadRequest(
+        val book: Book,
+        val chapter: BookChapter?,
+        val chapters: List<BookChapter>,
+        val refresh: Boolean,
+        val saveSelectionProgress: (suspend (Book, BookChapter) -> Unit)?,
+        val loadId: Long,
+    )
+
+    /**
+     * 拉取 RSS 文章正文 (一次 [RssLoadRequest] 的完整处理)。
      *
      * 分支 (对照 app 端 ReadRssViewModel.initData):
      * 1. `book.originName == "RSS" && !book.intro.isNullOrBlank()` → 直接返回 intro (RSS 源简介),
      *    baseUrl 取 `book.tocUrl` (与原版一致, 不解析绝对地址)
      * 2. `source.contentRule.content` 为空 → [RssContentResult.Url]: 无正文规则, 走 AnalyzeUrl
      *    解析出真实地址 + 请求头交 WebView `loadUrl(url, headerMap)`
-     * 3. 否则 [WebBook.getContentAwait] 拉正文 → [RssContentResult.Content]
+     * 3. 否则共享数据层获取入口 ([BookHelpShared.getContentAwait]): 缓存命中就显示;
+     *    未命中按既有 WebBook 规则解析并落盘
+     *
+     * 本次请求只取一次完整目录 ([RssLoadRequest.chapters] 快照优先, 未带时向会话回补一次),
+     * 目标章解析与下一章地址共用这一份, 不逐层查库/回源 (避免读到别书目录或反复请求);
+     * 取不到目标章时返回 [RssContentResult.Error], 由页面手动刷新重试。
+     *
+     * 手动刷新 ([RssLoadRequest.refresh]): 请求副本上清先前目录响应, 正文缓存清理与
+     * 重新获取由共享获取入口完成; 普通读取保留既有详情/目录响应复用。
+     *
+     * 本次加载只取一份 [BookSource]: 解析、包装、UA/header 都用它, 结果经
+     * [RssContentResult.source] 供页面 webJs 注入与跳转拦截。
      *
      * 返回的 [RssContentResult.Content.html] 已经过 [clHtml] 包装 (webJs 脚本或图片/视频自适应样式),
      * 调用方直接交 WebView `loadDataWithBaseURL(baseUrl, html, ...)` 即可, 与原版渲染一致。
      *
      * 失败时返回 [RssContentResult.Error] (内部已记录 [AppLog]), 不会抛异常, 调用方无需 try-catch。
-     *
-     * @param book RSS 源对应的 Book
-     * @param chapterIndex 章节 index (文章在章节列表中的位置)
-     * @return [RssContentResult] 三态结果
      */
-    suspend fun loadRssContent(book: Book, chapterIndex: Int): RssContentResult {
+    suspend fun loadRssContent(request: RssLoadRequest): RssContentResult {
+        // 已解析出的章节随失败终态带回
+        var knownChapter: BookChapter? = null
         return try {
+            val book = request.book
+            // 强刷清请求副本的先前目录响应
+            if (request.refresh) {
+                book.tocHtml = ""
+            }
             val source = appDb.bookSourceDao.getBookSource(book.origin)
                 ?: throw IllegalStateException("未找到书源 (origin=${book.origin})")
             val intro = book.intro
@@ -115,18 +146,19 @@ object RssHelp {
                     baseUrl = book.tocUrl,
                     userAgent = readUserAgent(source),
                     chapter = null,
+                    source = source,
                 )
             }
-            // 对照原版 ReadRssViewModel.initData: upBook 拉取目录后从 chapterList 取章;
-            // DB 无目录时回源拉取 (书架书落库; runPerJs 对照原版 loadChapterList 的
-            // inBookshelf 参数), 避免"未入架/目录未入库的书 → 未找到章节"功能退化
-            val chapter = appDb.bookChapterDao.getChapter(book.bookUrl, chapterIndex)
-                ?: fetchChapterListFromSource(
-                    book,
-                    source,
-                    runPerJs = !book.isNotShelf,
-                ).getOrNull(chapterIndex)
-                ?: throw IllegalStateException("未找到章节 (index=$chapterIndex)")
+            // 本次请求只取一次完整会话目录 (当次目录快照优先; 未带目录时向会话回补一次);
+            // 目标章与下一章地址共用这一份 —— 不再逐层回源/查库, 避免读到别书目录或反复请求
+            val chapters = request.chapters.takeIf { it.isNotEmpty() }
+                ?: BookChapterLoader.loadChapterList(book)
+            val chapter = request.chapter
+                ?: chapters.getOrNull(book.durChapterIndex)
+                ?: throw IllegalStateException("未找到章节 (index=${book.durChapterIndex})")
+            knownChapter = chapter
+            // 选篇进度: 解析出源/章之后、正文开始之前落库 (由选篇持有一次性事实)
+            request.saveSelectionProgress?.invoke(book, chapter)
             // 对照 ReadRssViewModel.initData: baseUrl 按是否 RSS 源在书源地址与目录地址间二选一
             val baseUrl = if (book.originName == "RSS") source.bookSourceUrl else book.tocUrl
             if (source.contentRule.content.isNullOrBlank()) {
@@ -143,26 +175,46 @@ object RssHelp {
                     headerMap = analyzeUrl.headerMap.toMap(),
                     userAgent = analyzeUrl.getUserAgent(),
                     chapter = chapter,
+                    source = source,
                 )
             }
-            val body = WebBook.getContentAwait(source, book, chapter)
-            RssContentResult.Content(
-                html = clHtml(source, body),
+            // 共享数据层获取入口 (缓存命中即显示; 未命中/刷新按既有规则解析并落盘);
+            // 下一章地址在同份已接纳目录里按当前章址定位
+            val content = BookHelpShared.getContentAwait(
+                source, book, chapter, request.refresh,
+                nextUrlProvider = { nextChapterUrl(chapter, chapters) },
+            )
+            return RssContentResult.Content(
+                html = clHtml(source, content),
                 baseUrl = NetworkUtils.getAbsoluteURL(baseUrl, chapter.url),
                 userAgent = readUserAgent(source),
                 chapter = chapter,
+                source = source,
             )
         } catch (e: Throwable) {
             // 协程取消需向上抛出, 不被 catch 吞掉
             if (e is kotlinx.coroutines.CancellationException) throw e
             AppLog.put("RSS 正文加载失败\n${e.message}", e)
-            RssContentResult.Error(e.message ?: "加载正文失败", null)
+            RssContentResult.Error(e.message ?: "加载正文失败", knownChapter)
         }
     }
 
-    /** 书源 header 里的 UA (对照 `runScriptWithContext { source.getHeaderMap().getUserAgent() }`)。 */
+    /** 书源 header 里的 UA (对照 `runScriptWithContext { source.getHeaderMap().getUserAgent() }`)。
+     *  协程取消原样向上抛, 其余解析失败返回 null。 */
     private suspend fun readUserAgent(source: BookSource): String? =
-        runCatching { runScriptWithContext { source.getHeaderMap().getUserAgent() } }.getOrNull()
+        try {
+            runScriptWithContext { source.getHeaderMap().getUserAgent() }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            null
+        }
+
+    /** 下一章原始地址 (分页正文解析): 在同份已接纳目录里按当前章址定位; 末章/未知地址返回 null。 */
+    private fun nextChapterUrl(chapter: BookChapter, chapters: List<BookChapter>): String? {
+        val index = chapters.indexOfFirst { it.url == chapter.url }
+        return if (index < 0) null else chapters.getOrNull(index + 1)?.url
+    }
 
     /**
      * 正文 HTML 包装 (逐行对照 app 端 ReadRssViewModel.clHtml)。
@@ -196,14 +248,19 @@ object RssHelp {
  *
  * 供 UI 层 `when` 穷尽分支渲染:
  * - [Content]: 正文 HTML (已 clHtml 包装), WebView `loadDataWithBaseURL(baseUrl, html, ...)`
- * - [Url]: 无正文规则, WebView `loadUrl(url, headerMap)`
+ * - [Url]: 无正文规则, WebView 直接 loadUrl(url, headerMap)
  * - [Error]: 加载失败, [Error.message] 供 UI 显示
  *
- * [chapter] 供 UI 显示标题 + "浏览器打开"; intro 分支与 Error 分支可能为 null。
+ * [chapter] 供 UI 显示标题 + "浏览器打开"; [source] 是本次加载实际用的书源,
+ * 页面的 webJs 注入/跳转拦截必须用同一份。
+ * chapter 在简介或尚未定位文章的失败结果中为 null; source 仅 Error 分支为 null。
  */
 sealed class RssContentResult {
-    /** 关联的章节 (intro 分支与 Error 分支为 null) */
+    /** 关联的章节 (简介或尚未定位文章的失败结果为 null) */
     abstract val chapter: BookChapter?
+
+    /** 本次加载实际使用的书源 (仅 Error 分支为 null) */
+    abstract val source: BookSource?
 
     /** 正文 HTML (已 clHtml 包装), 交 WebView loadDataWithBaseURL */
     data class Content(
@@ -211,6 +268,7 @@ sealed class RssContentResult {
         val baseUrl: String,
         val userAgent: String?,
         override val chapter: BookChapter?,
+        override val source: BookSource?,
     ) : RssContentResult()
 
     /** 无正文规则: WebView 直接 loadUrl(url, headerMap) */
@@ -219,8 +277,11 @@ sealed class RssContentResult {
         val headerMap: Map<String, String>,
         val userAgent: String?,
         override val chapter: BookChapter,
+        override val source: BookSource?,
     ) : RssContentResult()
 
     /** 加载失败 (message 供 UI 显示; chapter 可能为 null) */
-    data class Error(val message: String, override val chapter: BookChapter?) : RssContentResult()
+    data class Error(val message: String, override val chapter: BookChapter?) : RssContentResult() {
+        override val source: BookSource? get() = null
+    }
 }

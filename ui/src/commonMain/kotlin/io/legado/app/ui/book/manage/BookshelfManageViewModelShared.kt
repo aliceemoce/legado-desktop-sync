@@ -6,16 +6,27 @@ import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookChapter
 import io.legado.app.data.entities.BookSource
-import io.legado.app.help.book.LocalBookLocators
+import io.legado.app.help.book.BookHelpShared
+import io.legado.app.exception.LocalBookSourceFileDeleteException
+import io.legado.app.help.book.delBookCore
 import io.legado.app.help.book.isLocal
 import io.legado.app.help.book.removeType
 import io.legado.app.help.config.AppConfigProviders
 import io.legado.app.help.coroutine.Coroutine
 import io.legado.app.help.toast.Toasters
+import io.legado.app.model.session.BookSessionStore
+import io.legado.app.model.session.sessionCopy
 import io.legado.app.model.webBook.WebBook
 import io.legado.app.ui.book.manage.BookshelfManagePlatformProviders.get
 import io.legado.app.ui.compose.platform.syncGetString
+import io.legado.app.ui.root.BookContentKey
+import io.legado.app.ui.root.toRouteRef
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -35,9 +46,7 @@ import kotlinx.coroutines.flow.asStateFlow
  * DAO/AppConfig 走 [AppDbProviders.get]/[AppConfigProviders.get]; `execute{...}` 链式回调
  * 下沉为直接调 [Coroutine.async], 行为等价。
  *
- * 平台专属逻辑经 [BookshelfManagePlatform] 注入: BookHelp.getChapterFiles、
- * FileBook.deleteBook (DocumentFile/ContentResolver) 留 app 端, 本地书删除经
- * deleteLocalBook 委托。
+ * 章节文件列表由 [BookshelfManagePlatform] 提供，删除复用四端下架入口。
  *
  * 状态桥接: batchChangeSourceState/Process → StateFlow, upAdapter → SharedFlow (事件语义);
  * app 端 VM 用 viewModelScope.launch { collect { liveData.postValue(it) } } 桥接。
@@ -46,8 +55,7 @@ import kotlinx.coroutines.flow.asStateFlow
  * exportBookshelf 留 app 端 (依赖 context.filesDir + 文件流)。
  *
  * @param scope 协程作用域 (Android = viewModelScope / 桌面 = 应用主作用域)
- * @param platform 平台专属依赖聚合 (Book.migrateTo + BookHelp.getChapterFiles +
- *   FileBook.deleteBook)
+ * @param platform 书籍迁移与缓存列表入口。
  */
 @Suppress("MemberVisibilityCanBePrivate")
 class BookshelfManageViewModelShared(
@@ -96,16 +104,16 @@ class BookshelfManageViewModelShared(
     /**
      * 章节缓存列表更新通知流 (对照原 `upAdapterLiveData: MutableLiveData<String>`)。
      *
-     * [loadCacheFiles] 完成扫描后按批推送本批已扫描完成的 bookUrl 列表 (任务2: 批量发射,
-     * 每批 20 本合并一次, 避免海量书籍逐本发射事件), 对应原版 notifyItemChanged。
-     * 用 SharedFlow: 同一批重复推送相同 bookUrl, StateFlow 会去重导致该行不再刷新。
+     * 载荷使用完整 [BookContentKey] 列表: 实际删除缓存后发布失效 key, 批量扫描完成后
+     * 按批发布已扫描完成的 key (每批 20 本合并一次, 对应原版 notifyItemChanged)。
+     * 用 SharedFlow: 同一批重复推送相同 key, StateFlow 会去重导致该行不再刷新。
      */
-    private val _upAdapter = MutableSharedFlow<List<String>>(
+    private val _upAdapter = MutableSharedFlow<List<BookContentKey>>(
         replay = 1,
         extraBufferCapacity = 8,
         onBufferOverflow = BufferOverflow.DROP_OLDEST,
     )
-    val upAdapter: SharedFlow<List<String>> = _upAdapter.asSharedFlow()
+    val upAdapter: SharedFlow<List<BookContentKey>> = _upAdapter.asSharedFlow()
 
     /**
      * 当前缓存加载协程 (对照原 `private var loadChapterCoroutine: Coroutine<Unit>?`)。
@@ -119,18 +127,47 @@ class BookshelfManageViewModelShared(
     /**
      * 每本书已缓存的章节 URL 集合 (对照原 `val cacheChapters = hashMapOf<String, HashSet<String>>()`)。
      *
-     * Activity 多处直接读写 (`viewModel.cacheChapters[book.bookUrl]?.add(chapter.url)`
-     * / `?.size` / `?.let { ... }`), 通过 getter 转发暴露可变映射, 行为不变。
+     * 扫描在 IO 协程执行, 路由成功事件在 UI 线程到达, 所有读写统一走 [cacheLock];
+     * 初次扫描尚未发布时, 成功事件先落 [pendingCachedChapters], 扫描完成再合并。
      */
-    val cacheChapters = hashMapOf<String, HashSet<String>>()
+    private val cacheChapters = hashMapOf<BookContentKey, HashSet<String>>()
+    private val pendingCachedChapters = hashMapOf<BookContentKey, HashSet<String>>()
+    /** 当前一次 loadCacheFiles 请求实际扫描的书籍身份及对应书快照 (用于比较实际缓存目录)。 */
+    private var scanningBooks: Map<BookContentKey, Book> = emptyMap()
+    private val cacheLock = SynchronizedObject()
 
     /**
-     * 每本书缓存文件总字节 (任务要求"缓存统计:展示每本书缓存大小")。
+     * 将已落盘章节合并进缓存集合。
      *
-     * [loadCacheFiles] 扫描时调用 [BookshelfManagePlatform.getCacheSize] 累加, 供宿主端
-     * [io.legado.app.ui.route.BookshelfManageRoute.cacheInfo] 拼接 "12/100 · 3.5MB" 文案。
+     * 只接受当前扫描范围内且与同键扫描对象实际缓存目录一致的书写入结果:
+     * 初次扫描未发布时暂存 pending, 已发布则直接加入; 改名后旧目录迟到的
+     * 保存事件因目录不同被拒绝。该方法可在 UI 线程调用, 内部短锁保护普通 HashSet。
      */
-    val cacheSizes = hashMapOf<String, Long>()
+    fun mergeCachedChapter(book: Book, chapterUrl: String) {
+        val key = BookContentKey(book.bookUrl, book.origin)
+        synchronized(cacheLock) {
+            val scanningBook = scanningBooks[key] ?: return@synchronized
+            if (book.name != scanningBook.name &&
+                BookHelpShared.shouldUpdateCacheFolder(scanningBook, book)
+            ) return@synchronized
+            val cached = cacheChapters[key]
+            if (cached != null) {
+                cached.add(chapterUrl)
+            } else {
+                // 只暂存当前扫描范围内、尚未 publish 的书的成功事件;
+                // 范围外不建 pending, 下次打开该书分组由磁盘扫描发现, 避免无消费累积。
+                pendingCachedChapters.getOrPut(key) { hashSetOf() }.add(chapterUrl)
+            }
+        }
+    }
+
+    /** 当前缓存章节数; 初次扫描完成前用已到达的成功事件数先行展示。 */
+    fun cacheChapterCount(bookUrl: String, origin: String): Int? {
+        val key = BookContentKey(bookUrl, origin)
+        return synchronized(cacheLock) {
+            cacheChapters[key]?.size ?: pendingCachedChapters[key]?.size
+        }
+    }
 
     /**
      * 批量更新书籍 canUpdate 标记, 对应 app 端 `upCanUpdate(books, canUpdate)`。
@@ -174,10 +211,7 @@ class BookshelfManageViewModelShared(
     /**
      * 删除书籍, 对应 app 端 `deleteBook(books, deleteOriginal)`。
      *
-     * # 实现细节保持
-     *
-     * - `appDb.bookDao.delete(*books.toTypedArray())` 先从数据库删除;
-     * - 本地书 (isLocal) 调 [BookshelfManagePlatform.deleteLocalBook] 删源文件并清掉它的路径记忆。
+     * 每本按确认时的来源下架，只有删除成功后，才按勾选清理允许删除的本地原件。
      *
      * 删源文件失败 (典型是目录授权失效) 必须报出来: 库里已删、文件还在磁盘上, 不说的话
      * 用户只能看到书从书架消失而不知道文件没删。单本失败不阻断其余书 (批量删除)。
@@ -189,15 +223,14 @@ class BookshelfManageViewModelShared(
      */
     fun deleteBook(books: List<Book>, deleteOriginal: Boolean = false) {
         Coroutine.async(scope = scope) {
-            appDb.bookDao.delete(*books.toTypedArray())
             books.forEach { book ->
-                if (!book.isLocal) return@forEach
-                // 路径记忆只关缓存, 不碰文件 (删文件唯一走统一入口)
-                LocalBookLocators.get().removeLocalPathCache(book)
-                runCatching {
-                    platform.deleteLocalBook(book, deleteOriginal)
-                }.onFailure { e ->
-                    reportLocalBookSourceFileDeleteFailure(book, e)
+                try {
+                    book.sessionCopy().delBookCore(deleteOriginal)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    currentCoroutineContext().ensureActive()
+                    reportBookshelfFailure(book, e, deleting = true)
                 }
             }
         }
@@ -216,10 +249,8 @@ class BookshelfManageViewModelShared(
      *    - `WebBook.preciseSearchAwait` 精确搜索书籍, 失败记录 AppLog 并跳过;
      *    - tocUrl 为空时 `WebBook.getBookInfoAwait` 取详情, 失败记录 AppLog 并跳过;
      *    - `WebBook.getChapterListAwait` 取目录, 失败记录 AppLog 并跳过; 成功则:
-     *      * `platform.migrateBook(book, newBook, toc)` 迁移进度/分组/自定义字段
-     *        (替代原 `book.migrateTo(newBook, toc)`, 行为等价);
-     *      * `book.removeType(BookType.updateError)` 清更新错误标记;
-     *      * `appDb.bookDao.insert(newBook)` + `appDb.bookChapterDao.insert(*toc)`;
+     *      * 经 [BookSessionStore.withBook] 取该书会话, 调 `changeSource(source, newBook, toc)`
+     *        统一完成迁移、事务落库、转绑与发布, 调用方不再自行整行写/插章节;
      *    - `delay(changeSourceDelay)` 限速 (避免被源封禁, 与原一致)。
      * 3. onStart 推送 batchChangeSourceState=true (Activity 显示 waitDialog);
      *    onFinally 推送 false (Activity 隐藏 waitDialog)。
@@ -253,10 +284,9 @@ class BookshelfManageViewModelShared(
                     .onFailure {
                         AppLog.put("获取目录出错\n${it.message}", it, true)
                     }.getOrNull()?.let { toc ->
-                        platform.migrateBook(book, newBook, toc)
-                        book.removeType(BookType.updateError)
-                        appDb.bookDao.insert(newBook)
-                        appDb.bookChapterDao.insert(*toc.toTypedArray())
+                        BookSessionStore.withBook(book.toRouteRef()) {
+                            it.changeSource(source, newBook, toc)
+                        }
                     }
                 delay(changeSourceDelay)
             }
@@ -279,13 +309,11 @@ class BookshelfManageViewModelShared(
      *      变化时发射, 已扫描过的书不会重复推送事件);
      *    - 否则取 [BookshelfManagePlatform.getChapterFiles] (替代原
      *      `BookHelp.getChapterFiles(book)`, 返回已缓存的章节文件名集合);
-     *    - 若缓存文件名非空, 取 `appDb.bookChapterDao.getChapterList(bookUrl)` 同步
-     *      `book.totalChapterNum`, 遍历章节判断:
+     *    - 若缓存文件名非空, 读取同书址同来源的正式目录，遍历章节判断:
      *      * `cacheNames.contains(chapter.getFileName())` 文件存在 → 加入 chapterCaches;
+     *      * 线上音视频书媒体本体命中缓存白名单后缀 (歌词单独不算) → 加入 chapterCaches;
      *      * `chapter.isVolume` 卷章节 (无正文) → 也视为已缓存 (与原一致);
      *    - 把 chapterCaches 存入 [cacheChapters];
-     *    - 调 [BookshelfManagePlatform.getCacheSize] 取缓存总字节存入 [cacheSizes]
-     *      (任务要求"缓存统计:展示每本书缓存大小");
      *    - 每扫描完成 20 本合并推送一次 [_upAdapter] (任务2: 批量发射, 对照原
      *      `upAdapterLiveData.sendValue(book.bookUrl)` 逐本通知, 由宿主端按 bookUrl
      *      per-key 聚合, 单书事件仅触发该书行局部刷新, 不再整页重组);
@@ -296,40 +324,120 @@ class BookshelfManageViewModelShared(
      * @param books 待扫描缓存的书籍列表
      */
     fun loadCacheFiles(books: List<Book>) {
+        startCacheScan(books, emptySet())
+    }
+
+    /**
+     * 缓存计数失效 (实际删除或缓存目录迁移完成) 后按完整 [BookContentKey] 发布失效,
+     * 清除已发布与 pending 计数, 并重扫磁盘真实文件 (确保计数准确且可重新下载)。
+     */
+    fun reloadCacheFilesAfterInvalidation(books: List<Book>, invalidatedKeys: Set<BookContentKey>) {
+        startCacheScan(books, invalidatedKeys)
+    }
+
+    private fun startCacheScan(books: List<Book>, invalidatedKeys: Set<BookContentKey>) {
+        // 先取消旧 Job 再更新范围/清理状态: 旧 Job 阻塞读返回后根据自身 Job 活跃态
+        // 在发布锁内复核, 不依赖代次令牌。
         loadChapterCoroutine?.cancel()
+        val scanning = books.asSequence()
+            .filterNot { it.isLocal }
+            .associate { BookContentKey(it.bookUrl, it.origin) to it }
+        val invalidated = invalidatedKeys.toMutableSet()
+        synchronized(cacheLock) {
+            val previous = scanningBooks
+            scanningBooks = scanning
+            val scanningKeys = scanning.keys
+            // 只保留本次扫描范围的缓存与 pending, 切组回来后不复用无归属旧计数。
+            cacheChapters.keys.retainAll(scanningKeys)
+            pendingCachedChapters.keys.retainAll(scanningKeys)
+            previous.forEach { (key, oldBook) ->
+                val newBook = scanning[key] ?: return@forEach
+                if (oldBook.name != newBook.name &&
+                    BookHelpShared.shouldUpdateCacheFolder(oldBook, newBook)
+                ) invalidated.add(key)
+            }
+            invalidated.forEach { key ->
+                cacheChapters.remove(key)
+                pendingCachedChapters.remove(key)
+            }
+        }
+        if (invalidated.isNotEmpty()) {
+            _upAdapter.tryEmit(invalidated.toList())
+        }
         loadChapterCoroutine = Coroutine.async(scope = scope) {
+            currentCoroutineContext().ensureActive()
             // 批量发射窗口: 每批 20 本合并 emit 一次, 降低事件量 (任务2)
-            val batch = ArrayList<String>(20)
+            val batch = ArrayList<BookContentKey>(20)
             books.forEach { book ->
-                if (!book.isLocal && !cacheChapters.contains(book.bookUrl)) {
+                currentCoroutineContext().ensureActive()
+                val key = BookContentKey(book.bookUrl, book.origin)
+                val shouldScan = synchronized(cacheLock) {
+                    !book.isLocal && !cacheChapters.containsKey(key)
+                }
+                if (shouldScan) {
                     val chapterCaches = hashSetOf<String>()
                     val cacheNames = platform.getChapterFiles(book)
+                    // getChapterFiles 是非挂起阻塞读, 返回后 Job 可能已被取消
+                    currentCoroutineContext().ensureActive()
                     if (cacheNames.isNotEmpty()) {
-                        appDb.bookChapterDao.getChapterList(book.bookUrl).also {
-                            book.totalChapterNum = it.size
-                        }.forEach { chapter ->
-                            if (cacheNames.contains(chapter.getFileName()) || chapter.isVolume) {
+                        val chapters = appDb.bookChapterDao.getShelfChapters(book.bookUrl, book.origin, 0, Int.MAX_VALUE)
+                        currentCoroutineContext().ensureActive()
+                        chapters.forEach { chapter ->
+                            if (cacheNames.contains(chapter.getFileName()) ||
+                                chapter.isVolume ||
+                                BookHelpShared.hasChapterMediaCache(book, chapter)
+                            ) {
                                 chapterCaches.add(chapter.url)
                             }
                         }
                     }
-                    cacheChapters[book.bookUrl] = chapterCaches
-                    // 缓存大小统计: 平台遍历缓存目录求和 (任务要求"展示每本书缓存大小")
-                    cacheSizes[book.bookUrl] = platform.getCacheSize(book)
-                    batch.add(book.bookUrl)
+                    currentCoroutineContext().ensureActive()
+                    // 范围清理与发布在同一短锁内: 旧 Job 已取消时不得写回结果。
+                    val job = currentCoroutineContext()[Job]
+                    val published = synchronized(cacheLock) {
+                        if (job?.isActive != true) {
+                            false
+                        } else {
+                            // 扫描期间到达的成功事件 (以及并发的旧扫描结果) 不能被本次空/旧结果覆盖
+                            cacheChapters[key]?.let { chapterCaches.addAll(it) }
+                            pendingCachedChapters.remove(key)?.let { chapterCaches.addAll(it) }
+                            cacheChapters[key] = chapterCaches
+                            true
+                        }
+                    }
+                    if (!published) {
+                        currentCoroutineContext().ensureActive()
+                        return@async
+                    }
+                    batch.add(key)
                     if (batch.size >= 20) {
+                        currentCoroutineContext().ensureActive()
                         _upAdapter.tryEmit(batch.toList())
                         batch.clear()
                     }
                 }
-                ensureActive()
+                currentCoroutineContext().ensureActive()
             }
             if (batch.isNotEmpty()) {
+                currentCoroutineContext().ensureActive()
                 _upAdapter.tryEmit(batch.toList())
             }
         }
     }
 
+}
+
+/** 四端共用的书架操作反馈。桌面的日志通道不显示界面提示。 */
+fun reportBookshelfFailure(book: Book, e: Throwable, deleting: Boolean) {
+    if (e is CancellationException) throw e
+    if (e is LocalBookSourceFileDeleteException) {
+        reportLocalBookSourceFileDeleteFailure(book, e)
+        return
+    }
+    val action = if (deleting) "删除书籍" else "加入书架"
+    val message = "$action《${book.name}》失败\n${e.message.orEmpty()}"
+    AppLog.put(message, e)
+    Toasters.get().toast(message)
 }
 
 /**
@@ -345,31 +453,7 @@ fun reportLocalBookSourceFileDeleteFailure(book: Book, e: Throwable) {
     )
 }
 
-/**
- * 书架管理平台专属依赖聚合接口 (KMP 注入点)。
- *
- * 用一个聚合接口封装所有平台专属依赖, 避免在 [BookshelfManageViewModelShared] 构造函数
- * 列出 5+ 个 lambda 参数 (违反"避免超多继承与参数传递"原则)。
- *
- * 各端实现:
- * - **Android**: `AndroidBookshelfManagePlatform` 包装 `Book.migrateTo` /
- *   `BookHelp.getChapterFiles` / `FileBook.deleteBook`;
- * - **桌面**: `DesktopBookshelfManagePlatform` (BookStorageProviders 取章节文件,
- *   删源文件走 `FileBook.deleteBook`);
- * - **iOS / 鸿蒙**: `NativeBookshelfManagePlatform` (与桌面同一口径: BookStorageProviders 取章节文件,
- *   删源文件走 `FileBook.deleteBook`)。
- *
- * # 为何不扩展既有 Provider 接口
- *
- * - [io.legado.app.help.book.BookHelpAccessor] 仅暴露 saveContent, 不含 getChapterFiles
- *   (BookHelp 重 Android 依赖留 app 端);
- * - [io.legado.app.model.fileBook.FileBookAccessor.deleteBook] 带 deleteOriginal 参数但只删字节,
- *   与书架批量删除要的"先删库再删文件"顺序不同;
- * - 用聚合接口注入只改 BookshelfManageViewModel 一处, 不扩散既有 accessor, 符合
- *   "避免超多 Provider 接口" 原则。
- *
- * 模式参考 [io.legado.app.ui.book.changesource.ChangeBookSourcePlatform]。
- */
+/** 书架管理与按网址添加书籍共用的迁移和缓存列表入口。 */
 interface BookshelfManagePlatform {
 
     /**
@@ -395,29 +479,6 @@ interface BookshelfManagePlatform {
      * @return 已缓存的章节文件名集合 (不含路径, 用于 [BookChapter.getFileName] 比对)
      */
     fun getChapterFiles(book: Book): HashSet<String>
-
-    /**
-     * 统计书籍缓存文件总字节 (任务要求"缓存统计:展示每本书缓存大小")。
-     *
-     * app 端委托 `BookHelp` 缓存目录遍历求和 (book_cache/<folder>/ 下所有文件 size 累加)。
-     * 默认返回 0, 未实现端不显示大小, 不破坏现有行为。
-     *
-     * @param book 待统计的书籍
-     * @return 缓存文件总字节; 0 表示无缓存或未实现
-     */
-    fun getCacheSize(book: Book): Long = 0L
-
-    /**
-     * 删除本地书源文件 (对照 `FileBook.deleteBook(book, deleteOriginal)`)。
-     *
-     * 各端统一委托 `FileBook.deleteBook(book, deleteOriginal)` —— 删源文件只有这一个入口
-     * (清章节缓存 + 删封面 + 按 deleteOriginal 删源文件); iOS/鸿蒙的目录授权由该入口外层的
-     * 授权装饰器挂点, 授权失效时抛异常而不是默不作声。
-     *
-     * @param book 待删除的本地书
-     * @param deleteOriginal 是否同时删除源文件 (本地 txt/epub 等场景)
-     */
-    fun deleteLocalBook(book: Book, deleteOriginal: Boolean)
 }
 
 /**

@@ -1,5 +1,6 @@
 package io.legado.app.ui.root
 
+import io.legado.app.constant.AppLog
 import io.legado.app.constant.EventBus
 import io.legado.app.constant.PreferKey
 import io.legado.app.constant.SourceType
@@ -17,22 +18,25 @@ import io.legado.app.help.coroutine.IoDispatcher
 import io.legado.app.help.coroutine.mainDispatcher
 import io.legado.app.help.toast.Toasters
 import io.legado.app.model.fileBook.FileBook
+import io.legado.app.model.fileBook.LocalMediaDirType
 import io.legado.app.ui.book.import.ImportFileItem
 import io.legado.app.ui.book.read.config.FontItem
 import io.legado.app.ui.book.source.BookSourceSort
 import io.legado.app.ui.compose.platform.syncGetString
 import io.legado.app.ui.widget.dialog.WaitDialogHandle
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.StateFlow
 import io.legado.app.utils.FlowBus
 import io.legado.app.utils.encodeURI
 import io.legado.app.utils.isAbsUrl
 import io.legado.app.web.WebServerManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -144,6 +148,21 @@ interface PlatformCapabilities {
     ): Boolean = false
 
     /**
+     * 更新已打开的 RSS 直开窗内容 (每次明确加载结果推给原窗口, 不新开窗口)。
+     *
+     * 按 [actions] 定位窗口 (与 [openRssReader] 传同一个 actions 实例); 窗口标题/书源
+     * 菜单目标/cookie 标签随 [book] (当前订阅) 更新。默认 no-op: 移动端无 RSS 直开窗。
+     */
+    fun updateRssReader(
+        book: Book,
+        actions: RssToolbarActions,
+        url: String,
+        html: String?,
+        headerMap: Map<String, String>,
+        js: String?,
+    ) = Unit
+
+    /**
      * RSS 阅读是否直开独立窗口 (2026-08-07): true 时 ReadRssRoute 跳过页面外壳渲染
      * (内容加载期间无占位界面, 就绪后经 [openRssReader] 开窗); 移动端 false 保持内嵌页面。
      */
@@ -187,10 +206,6 @@ interface PlatformCapabilities {
     // Web 服务: 当前访问地址 ("" = 未运行), 开关态与副标题都由它派生
     val webServiceAddress: StateFlow<String> get() = WebServiceAddressState.flow
 
-    // 换封面源弹窗 (对照 app 端 ChangeCoverDialog)
-    fun showChangeCoverDialog(book: Book, onCoverSelected: (String) -> Unit) =
-        unsupported("更换封面源")
-
     // 评论列表对话框 (对照 app 端 ReviewListDialog BottomSheetDialogFragment)
     // 返回 true 表示平台已弹出对话框; false 时调用方回退共享列表页
     fun showReviewListDialog(
@@ -214,6 +229,9 @@ interface PlatformCapabilities {
 
     /** 保存引擎后刷新平台正在使用的朗读配置。 */
     fun onHttpTtsEdited(engine: HttpTTS) = Unit
+
+    /** 朗读引擎配置变更后按最新配置重新选路（仅已运行朗读时由各端重载，未运行不启动）。 */
+    fun onTtsEngineChanged() = Unit
 
     // 触摸滑动阈值 (对照 app 端 ViewConfiguration.get(ctx).scaledTouchSlop), 默认 0
     fun getScaledTouchSlop(): Int = 0
@@ -253,6 +271,51 @@ interface PlatformCapabilities {
         scope: CoroutineScope,
     ) {
         unsupported("导入所选书籍")
+    }
+
+    /**
+     * 选择目录并导入为本地媒体/漫画目录书。
+     *
+     * 目录引用来自导入页列表里的目录条目 ([dirRef]), 或经既有“书籍目录”选择器
+     * ([pickBookTreeUri]) 让用户选; 两个来源的目录授权均已登记 (Android SAF 持久树权限 /
+     * iOS、鸿蒙 BookTree 授权 / 桌面绝对路径), 重启后可直接访问; 目录本身只被引用,
+     * 不复制其中任何媒体文件。
+     *
+     * @param type 用户选定的目录内容类型 (视频/音频/漫画)
+     * @param scope 发起本次导入的页面请求作用域, 目录选择与导入随它取消
+     * @param dirRef 已选定的目录引用 (导入页里的目录条目给出, 免再弹选择器);
+     *   null = 经 [pickBookTreeUri] 让用户选
+     */
+    fun importLocalMediaDir(
+        type: LocalMediaDirType,
+        scope: CoroutineScope,
+        dirRef: String? = null,
+    ) {
+        scope.launch {
+            val parent = currentCoroutineContext()[Job]
+            val selected = dirRef ?: run {
+                try {
+                    awaitBookTreeUriSelection(parent)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    AppLog.put("选择目录失败\n${e.message}", e)
+                    Toasters.get().toast("选择目录失败")
+                    null
+                }
+            } ?: return@launch
+            try {
+                val book = withContext(IoDispatcher) {
+                    FileBook.importLocalMediaDir(selected, type)
+                }
+                Toasters.get().toast("已导入目录书：${book.name}")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                AppLog.put("导入目录书失败\n${e.message}", e)
+                Toasters.get().toast("导入目录书失败\n${e.message}")
+            }
+        }
     }
 
     /** 更新搜索过滤关键字 (对照 onSearchTextChange / viewModel.updateCallBackFlow) */
@@ -345,22 +408,22 @@ interface PlatformCapabilities {
     }
 
     /**
-     * 下架确认框 (对照原版 `BookInfoActivity.deleteBook` 的 alert) 是否由本能力面自己弹。
+     * 下架确认框是否由能力面自己弹 (历史钩子)。
      *
-     * true = 调用方直接把下架交给 [deleteBookshelfBook], 确认框与"删除源文件"勾选值都由能力面
-     *   自己处理 (安卓的系统 alert);
-     * false (默认) = 调用方先弹确认框 (本地书带"删除源文件"勾选), 再把勾选值交给 [deleteBookshelfBook]。
+     * 当前四端统一 false: 详情/阅读/音频/书架管理都由共享 [io.legado.app.ui.book.manage.startShelfDelete]
+     * 弹确认, 勾选值再交 [deleteBookshelfBook]; 能力面不再自己弹系统 alert (避免双弹窗)。
+     * true = 调用方直接把下架交给 [deleteBookshelfBook], 确认框与"删除源文件"勾选值由能力面处理。
      */
     fun confirmsDeleteBookInCapability(): Boolean = false
 
     /**
-     * 下架书目 (对照原版 `BaseReadViewModel.delBook`): 删章节 + 删记录 + 按 [deleteOriginal]
+     * 下架唯一执行入口 (对照原版 `BaseReadViewModel.delBook`): 删章节 + 删记录 + 按 [deleteOriginal]
      * 删本地书源文件; 不勾选时只下架、不碰文件 (onComplete: null=下架成功, false=失败)。
      *
-     * [onComplete] 在主线程回调 (调用方在其中做导航返回/状态派发); 实现内部在 IO 上删库/删文件。
+     * 媒体/漫画目录书与远端引用没有可删的本地源文件意图: 实现必须按共享门禁过滤, 即使收到
+     * deleteOriginal=true 也只移记录并清应用缓存/封面。
      *
-     * 默认实现忽略 [deleteOriginal] 委托 [toggleBookshelf]: 确认框由能力面自己弹的端
-     * (见 [confirmsDeleteBookInCapability]) 由它自己的下架流程取勾选值。
+     * [onComplete] 在主线程回调 (调用方在其中做导航返回/状态派发); 实现内部在 IO 上删库/删文件。
      */
     fun deleteBookshelfBook(
         book: Book,
@@ -434,6 +497,41 @@ interface PlatformCapabilities {
     val audioEnergyGlowSupported: Boolean get() = false
 
     /**
+     * 桌面歌词浮窗是否在本端有落点。
+     *
+     * Android 挂音频服务的悬浮窗 (需 SYSTEM_ALERT_WINDOW), 桌面建独立窗口;
+     * Harmony 仅在系统歌词组件可用 (API 23+) 时进入, iOS 仅在系统画中画可用时进入;
+     * 两端都不做无权/低版本降级, 不支持时入口隐藏。
+     */
+    val audioLyricOverlaySupported: Boolean get() = false
+
+    /** 桌面歌词浮窗权限是否已就绪 (Android 读 canDrawOverlays; 其余端无需申请)。 */
+    fun hasAudioLyricOverlayPermission(): Boolean = false
+
+    /** 浮窗宽度是否可调 (画中画/系统歌词组件的窗口尺寸由系统决定时为 false)。 */
+    val audioLyricOverlayWidthSupported: Boolean get() = true
+
+    /** 异步能力查询结果流 (鸿蒙 isDesktopLyricSupported); null = 该端能力是静态的。 */
+    val audioLyricOverlaySupportFlow: StateFlow<Boolean>? get() = null
+
+    /** 浮窗字号/颜色/背景控件与次行开关是否可用 (鸿蒙系统歌词组件自绘整段 LRC 时为 false)。 */
+    val audioLyricOverlayVisualStyleSupported: Boolean get() = true
+
+    /** 是否需要在音频页溢出菜单里额外提供"歌词外观"入口 (浮窗自身没有设置按钮的端)。 */
+    val audioLyricOverlayStyleInAppMenu: Boolean get() = false
+
+    /**
+     * 从当前可见页面申请桌面歌词浮窗权限。
+     *
+     * Android 走音频页既有的权限通道拉起系统悬浮窗权限页;
+     * 桌面无需申请, 直接回报已授权。返回值是撤销函数: 页面离开/会话结束时调用,
+     * 撤销未完成的申请, 迟到回执不再启用浮窗。
+     */
+    fun requestAudioLyricOverlayPermission(onResult: (Boolean) -> Unit): () -> Unit = {
+        onResult(false)
+    }
+
+    /**
      * 绘制期模糊 (框架模糊修饰符) 在当前系统上是否真的生效。
      *
      * 不生效的端由加载层先算好模糊位图 (见 BookImageLoader.blurForBackground),
@@ -449,6 +547,9 @@ interface PlatformCapabilities {
      * 开关拨了完全无效 —— 所以不支持的端直接隐藏条目。
      */
     val cronetSupported: Boolean get() = false
+
+    /** 是否支持系统主屏手势自动进入视频 PiP (Android 12+ 且设备支持 PiP)。 */
+    val autoPipSupported: Boolean get() = false
 
     /**
      * 是否能切应用内语言 (其他设置里的"语言"条目 gate)。
@@ -644,20 +745,6 @@ interface PlatformCapabilities {
         error("Importing associated files is not supported on this platform: $filePath")
     }
 
-    /**
-     * 阅读远程书籍中的压缩包 (对照 app 端 RemoteBookActivity.startRead 的 archive 分支)。
-     *
-     * 在默认书籍目录里找已下载的压缩包: 找到就走解压选章阅读 (onArchiveFileClick),
-     * 没找到就弹 archive_not_found 确认框, 用户确认后回调 [onNeedDownload] 下载并重试。
-     * 依赖平台文件系统 (Android SAF FileDoc), 未实现端提示不支持。
-     */
-    fun startReadRemoteArchive(
-        fileName: String,
-        scope: CoroutineScope,
-        stages: ImportStageHost,
-        onNeedDownload: () -> Unit,
-    ) = unsupported("阅读压缩包内的书")
-
     // 阅读样式平台能力 (各端按需 override, 未实现端返回空列表)
     // 对照 app 端 FontSelectDialog.loadFontFiles: 字体目录 + 本地字体合并去重排序
     /** 扫描字体文件列表 (对照 app 端 FontSelectDialog, 未实现端空列表) */
@@ -783,11 +870,13 @@ interface PlatformCapabilities {
     val monetColorExtractSupported: Boolean get() = false
 
     /**
-     * 一键取当前系统壁纸主色作种子, 派生日/夜两组色板写入 8 个主题色 pref 并走既有刷新管线
-     * 生效 (对照 ThemeCustomizeDialog.saveToPrefs 的写键+applyThemeMode)。壁纸取不到时 toast
-     * 提示且不改任何状态。
+     * 打开莫奈取色: 读当前系统壁纸主色作种子, 派生日/夜两组色板写入派生色层并走既有刷新管线
+     * 生效, 同时注册壁纸变化监听。读色在后台线程, 壁纸取不到时 toast 提示且不改任何状态。
      */
     fun applyMonetColorFromWallpaper() = unsupported("莫奈取色")
+
+    /** 关闭莫奈取色: 注销壁纸监听并清派生色层, 主题立即回落到用户主题色 */
+    fun disableMonetColorFollow() = unsupported("莫奈取色")
 
     // 换桌面图标平台能力 (对照 app 端 LauncherIconHelp.changeIcon: 多 LAUNCHER 组件运行时切换)。
     // Android 端 setComponentEnabledSetting 实现; iOS 端 setAlternateIconName 实现;

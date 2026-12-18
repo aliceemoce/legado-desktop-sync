@@ -1,11 +1,16 @@
 package io.legado.desktop.help.webview.win
 
+import eu.kanade.tachiyomi.network.interceptor.COOKIE_CLEARANCE
+import eu.kanade.tachiyomi.network.interceptor.clearanceValue
 import io.legado.app.constant.AppConst
 import io.legado.app.constant.AppLog
+import io.legado.app.utils.ignoreError
+import kotlinx.coroutines.CancellationException
 import io.legado.app.exception.NoStackTraceException
 import io.legado.app.help.getUserAgent
 import io.legado.app.help.toast.Toasters
 import io.legado.app.utils.browseUrl
+import io.legado.app.utils.randomUUIDString
 import io.legado.desktop.help.webview.DesktopWebViewEngineBase
 import io.legado.desktop.help.webview.DesktopWebViewWindowHandleBase
 import io.legado.desktop.help.webview.NavigationState
@@ -21,7 +26,10 @@ import io.legado.desktop.help.webview.win.WindowsWebViewEngine.openWindow
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
 /**
@@ -136,34 +144,56 @@ internal object WindowsWebViewEngine : DesktopWebViewEngineBase() {
 
     /**
      * 无头 CF 挑战求解: 复用 fetch 的会话创建/注入/导航路径, 主循环改为原生
-     * cookie 轮询 (cf_clearance 含 HttpOnly 时 document.cookie 读不到),
-     * 超时窗在本方法 withTimeout 保证 (不受 fetch 的 AppConst.timeLimit 限制)。
+     * cookie 轮询 (cf_clearance 含 HttpOnly 时 document.cookie 读不到);
+     * 引擎 cookie 库旧值作统一判定基线并定向清理, 超时窗在本方法 withTimeout 保证
+     * (不受 fetch 的 AppConst.timeLimit 限制)。
      */
     override suspend fun awaitChallengeCookies(
         url: String,
         headerMap: Map<String, String>?,
         delayTimeMs: Long,
         timeoutMs: Long,
+        cookieUrl: String,
         isSolved: (cookies: String) -> Boolean,
     ): String {
-        val instance = WebView2Instance.create(
-            visible = false,
-            title = "legado-cloudflare",
-            sniffResources = false,
-        ) ?: throw NoStackTraceException("WebView2 实例创建失败")
+        // 实例创建与注入/轮询共享同一超时预算 (不额外提前 20s); 取消丢弃已创建句柄时由 finally 清理
+        val instanceHolder = arrayOfNulls<WebView2Instance>(1)
+        var solvedCookies: String? = null
         try {
             return withTimeout<String>(timeoutMs) {
+                val instance = WebView2Instance.create(
+                    visible = false,
+                    title = "legado-cloudflare",
+                    sniffResources = false,
+                )?.also { instanceHolder[0] = it }
+                    ?: throw NoStackTraceException("WebView2 实例创建失败")
+                // 统一判定基线 = 引擎 cookie 库该 url 的真实旧 cf_clearance, 读出即定向清理
+                val old = clearanceValue(instance.cookies(cookieUrl, COOKIE_TIMEOUT_MS).orEmpty())
+                instance.deleteCookies(COOKIE_CLEARANCE, cookieUrl)
                 start(instance, WebViewFetchRequest(url = url, headerMap = headerMap, delayTime = delayTimeMs))
                 while (true) {
                     delay(delayTimeMs)
-                    val cookies = runCatching { instance.cookies(url, COOKIE_TIMEOUT_MS) }.getOrNull()
-                        ?: continue
-                    if (isSolved(cookies)) return@withTimeout cookies
+                    val cookies = instance.cookies(cookieUrl, COOKIE_TIMEOUT_MS) ?: continue
+                    val clearance = clearanceValue(cookies) ?: continue
+                    if (clearance != old && isSolved(cookies)) {
+                        coroutineContext.ensureActive()
+                        solvedCookies = cookies
+                        return@withTimeout cookies
+                    }
                 }
                 error("unreachable")
             }
         } finally {
-            instance.close()
+            instanceHolder[0]?.let { instance ->
+                try {
+                    withContext(NonCancellable) {
+                        instance.stopLoading()
+                        if (solvedCookies == null) instance.deleteCookies(COOKIE_CLEARANCE, cookieUrl)
+                    }
+                } finally {
+                    instance.close()
+                }
+            }
         }
     }
 
@@ -191,7 +221,7 @@ private const val PLATFORM_LABEL = "WebView2"
  * - 返回/前进用手动历史栈 (WebView2 历史 API 需 ICoreWebView2_9, 运行时版本门槛高;
  *   手动栈在导航完成时维护, 前进后退时置 historyNavPending 避免重复入栈);
  * - 页面标题经 executeScript("document.title") 读取 (避免新增未验证的 vtable 序号),
- *   非空且非 http 前缀才更新 (对齐 onReceivedTitle)。
+ *   非空且非 http 前缀才更新 (对齐 onReceivedTitle); 仅非 RSS 窗口, RSS 窗口标题是当前订阅名。
  */
 private class WebView2WindowHandle(
     request: WebViewWindowRequest,
@@ -201,6 +231,15 @@ private class WebView2WindowHandle(
 
     @Volatile
     private var instance: WebView2Instance? = null
+
+    /** 应用一次窗口请求 (仅在本引擎 WebView2Loop 上直接执行): 标题、源菜单目标、UA 与内容均取自本份请求。 */
+    private fun applyWindowRequest(created: WebView2Instance, load: WebViewWindowRequest) {
+        acceptRequest(load)
+        created.toolbar?.updateTitle(load.title)
+        created.toolbar?.updateSourceKey(load.cookieTag)
+        created.setUserAgent(load.effectiveUserAgent)
+        loadWindowContent(created, load)
+    }
 
     /** 导航超时任务: 页面挂起 (网络黑洞/连接重置) 时 NavigationCompleted 永不触发,
      * loading 指示一直转 (= 卡死感)。超时后停止 loading 并提示。 */
@@ -212,7 +251,7 @@ private class WebView2WindowHandle(
             delay(NAV_TIMEOUT_MS)
             if (!closedOnce.get()) {
                 created.toolbar?.setLoading(false)
-                runCatching { Toasters.get().toast("页面加载超时") }
+                ignoreError { Toasters.get().toast("页面加载超时") }
             }
         }
     }
@@ -258,7 +297,7 @@ private class WebView2WindowHandle(
             navTimeoutJob?.cancel()
             created.toolbar?.setLoading(false)
             AppLog.put("WebView2 页面加载失败: $url")
-            runCatching { Toasters.get().toast("页面加载失败") }
+            ignoreError { Toasters.get().toast("页面加载失败") }
         }
         created.onNavigationCompleted = { url ->
             navTimeoutJob?.cancel()
@@ -267,7 +306,7 @@ private class WebView2WindowHandle(
                 harvestWindowCookies(url, request.cookieTag) {
                     created.cookies(url, DesktopWebViewEngineBase.COOKIE_TIMEOUT_MS)
                 }
-                runCatching { request.onNavigated(url) }
+                ignoreError { request.onNavigated(url) }
                 val toolbar = created.toolbar
                 toolbar?.setLoading(false)
                 if (isLoginChecking()) {
@@ -276,29 +315,65 @@ private class WebView2WindowHandle(
                 } else if (toolbar != null) {
                     onNavigationForHistory(url)
                     toolbar.setCanNavigate(canGoBackInHistory(), canGoForwardInHistory())
-                    // 动态标题 (对齐 WebViewRoute.onReceivedTitle): 非空且非 http 前缀才更新
-                    scope.launch {
-                        val docTitle = runCatching {
-                            unwrapScriptResult(
-                                created.executeScript(
-                                    "document.title",
-                                    AppConst.timeLimit
+                    if (request.rssActions == null) {
+                        // 非 RSS 窗口动态标题 (对齐 WebViewRoute.onReceivedTitle): 非空且非 http 前缀才更新;
+                        // RSS 窗口标题是当前订阅名, 不被网页标题覆盖
+                        scope.launch {
+                            val docTitle = runCatching {
+                                unwrapScriptResult(
+                                    created.executeScript(
+                                        "document.title",
+                                        AppConst.timeLimit
+                                    )
                                 )
-                            )
-                        }.getOrNull()
-                        if (!docTitle.isNullOrBlank() && !docTitle.startsWith("http")) {
-                            toolbar.updateTitle(docTitle)
+                            }.getOrNull()
+                            if (!docTitle.isNullOrBlank() && !docTitle.startsWith("http")) {
+                                toolbar.updateTitle(docTitle)
+                            }
                         }
                     }
                 }
             }
         }
         created.onWindowClose = { close() }
-        val html = request.html
-        if (!html.isNullOrEmpty()) {
-            created.navigateToString(html)
-        } else {
-            created.navigate(request.url)
+        created.onWindowCloseRequested = {
+            request.onPageCloseRequested?.invoke() ?: close()
+        }
+        // 初始加载: 在 loop 内直接应用当前窗口请求 (初始 UA 为请求的 effectiveUserAgent)
+        WebView2Loop.post {
+            instance?.let { created -> applyWindowRequest(created, request) }
+        }
+    }
+
+    /**
+     * 窗口内容加载契约 (任意线程, 内部经 WebView2Loop 投递): 仅 RSS 窗口 (load.rssActions
+     * 非空) 的 [WebViewWindowRequest.html] 承载走 RSS 虚拟主文档 ([WebView2Instance.serveContent]
+     * + 本次加载专属标记头的 [WebView2Instance.navigateWithHeaders] 形态, 页面相对资源按
+     * [WebViewWindowRequest.url] 原点解析); 非 RSS 窗口 (登录/验证/浏览器) 维持原
+     * NavigateToString 承载。无 html 时清掉旧标记应答后携带 headerMap 导航
+     * (对照 app 端 `loadUrl(url, headerMap)`)。UA 由调用方 ([applyWindowRequest]) 随请求设置。
+     */
+    private fun loadWindowContent(
+        created: WebView2Instance,
+        load: WebViewWindowRequest,
+    ) {
+        val body = load.html
+        when {
+            !body.isNullOrEmpty() && load.rssActions != null -> {
+                // 本次加载专属标记: 仅随这一颗导航请求下发, serveContent 只应答带同标记的文档
+                // 请求 (子资源/iframe 无标记不套正文); 标记不写入 headerMap 持久数据
+                val marker = randomUUIDString()
+                created.serveContent(body.encodeToByteArray(), marker)
+                created.navigateWithHeaders(load.url, load.headerMap, marker)
+            }
+
+            !body.isNullOrEmpty() -> created.navigateToString(body)
+
+            else -> {
+                // URL 模式: 清旧 contentResponse (旧地址的标记应答不应命中本次导航)
+                created.clearServeContent()
+                created.navigateWithHeaders(load.url, load.headerMap)
+            }
         }
     }
 
@@ -313,8 +388,15 @@ private class WebView2WindowHandle(
             ToolbarAction.FORWARD -> navigateHistory(back = false)
 
             ToolbarAction.REFRESH -> {
-                created.toolbar?.setLoading(true)
-                created.reload()
+                // RSS 窗口刷新钮: shared 侧发起一次明确加载 (结果经 loadContent 更新本窗口);
+                // 非 RSS 窗口保持引擎 reload (对照原版 menu_refresh → webView.reload())
+                val rss = request.rssActions
+                if (rss != null) {
+                    rss.onRefresh()
+                } else {
+                    created.toolbar?.setLoading(true)
+                    created.reload()
+                }
             }
 
             // 溢出菜单展开/收起 (工具栏动态高度, 刷新 WebView2 bounds)
@@ -330,11 +412,15 @@ private class WebView2WindowHandle(
             // 复制当前页 URL (对照原版 menu_copy_url → sendToClip)
             ToolbarAction.COPY_URL -> {
                 val url = currentUrl ?: request.url
-                runCatching {
+                try {
                     java.awt.Toolkit.getDefaultToolkit().systemClipboard
                         .setContents(java.awt.datatransfer.StringSelection(url), null)
                     Toasters.get().toast("已复制 URL")
-                }.onFailure { AppLog.put("复制 URL 失败", it) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    AppLog.put("复制 URL 失败", e)
+                }
             }
 
             // 系统浏览器打开当前页 (对照原版 menu_open_in_browser → openUrl)
@@ -398,6 +484,13 @@ private class WebView2WindowHandle(
 
     override fun reload() {
         instance?.reload()
+    }
+
+    override fun loadContent(request: WebViewWindowRequest) {
+        // 在本引擎 loop 内取当前实例并应用; 窗口已关或实例未建出时不加载
+        WebView2Loop.post {
+            instance?.let { created -> applyWindowRequest(created, request) }
+        }
     }
 
     override fun destroySession() {

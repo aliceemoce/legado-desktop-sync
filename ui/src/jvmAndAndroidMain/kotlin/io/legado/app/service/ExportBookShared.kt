@@ -4,14 +4,14 @@ import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookChapter
 import io.legado.app.data.entities.ReplaceRule
+import io.legado.app.help.book.BookChapterLoader
 import io.legado.app.help.book.isLocal
 import io.legado.app.help.book.isLocalModified
 import io.legado.app.lib.epublib.domain.Author
 import io.legado.app.lib.epublib.domain.Date
 import io.legado.app.lib.epublib.domain.EpubBook
 import io.legado.app.lib.epublib.domain.Metadata
-import io.legado.app.model.ActiveReadBookRegistry
-import io.legado.app.model.fileBook.FileBook
+import io.legado.app.utils.ignoreError
 import java.io.OutputStream
 import java.nio.charset.Charset
 
@@ -22,7 +22,7 @@ import java.nio.charset.Charset
  * (onStartCommand/通知/lifecycleScope) 不可下沉, 但导出业务逻辑可下沉供 desktop/iOS/鸿蒙复用。
  * 本类提取不依赖 FileDoc/Glide/appCtx.assets/BookHelp.getImage/ReadBook 的纯业务
  * 方法: [setEpubMetadata] (纯 epublib domain 操作) / [exportTxt] (OutputStream 写入 + WebDav 上传) /
- * [ensureChapterList] (本地书目录重建入库, FileBook/数据库/活动阅读页注册表均 shared 可用)。
+ * [ensureChapterList] (本地书目录重建入库, 统一经 BookChapterLoader 读写)。
  * 正文拼接纯逻辑 (getAllContents/getExportData) 已进一步下沉 commonMain [ExportBookContentShared]。
  *
  * 平台依赖经 [ExportBookDeps] 注入: R.string 文案 / AppConfig (exportCharset 等) /
@@ -98,7 +98,7 @@ class ExportBookShared(private val deps: ExportBookDeps) {
                 deps.exportToWebDav(handle.uri, filename)
             }
         } catch (e: Throwable) {
-            runCatching { deps.deleteExportUri(handle.uri) }
+            ignoreError { deps.deleteExportUri(handle.uri) }
             throw e
         }
     }
@@ -106,30 +106,33 @@ class ExportBookShared(private val deps: ExportBookDeps) {
     /**
      * 导出前章节列表兜底重建 (对应 app 端 `ExportBookService.ensureChapterList`)。
      *
-     * 本地书被修改过时重新解析目录入库 (删旧章节行 → 批量插入 → 更新书籍 →
-     * 通知活动阅读页目录已更新); 列表仍为空且是本地书时再兜底重建一次,
-     * 避免把空章节列表当作目录损坏直接导出空文件。
+     * 本地书被修改过时重新解析目录, 经 [BookChapterLoader.commitCatalog] 替换旧章节;
+     * 列表仍为空且是本地书时再兜底重建一次, 只补空 (onlyIfEmpty), 不覆盖并发已写入的目录。
+     * 解析/提交失败与取消直接传播给调用方既有导出错误处理; 成功时只使用提交返回的列表, 不读旧库目录。
+     * 书内容未修改且库目录非空时直接返回库目录。
      */
     suspend fun ensureChapterList(book: Book): List<BookChapter> {
         val appDb = AppDbProviders.get()
         if (book.isLocalModified()) {
-            runCatching { FileBook.getChapterList(book) }.onSuccess {
-                appDb.bookChapterDao.delByBook(book.bookUrl)
-                appDb.bookChapterDao.insert(*it.toTypedArray())
-                appDb.bookDao.update(book)
-                // 通知活动阅读页目录已更新; 阅读页未打开时不动作
-                ActiveReadBookRegistry.current?.onChapterListUpdated(book)
-            }
+            val oldBook = book.copy()
+            val chapters = BookChapterLoader.fetchCatalog(book, null)
+            return BookChapterLoader.commitCatalog(
+                oldBook = oldBook,
+                book = book,
+                chapters = chapters,
+            )
         }
-        var list = appDb.bookChapterDao.getChapterList(book.bookUrl)
+        val list = appDb.bookChapterDao.getChapterList(book.bookUrl)
         if (list.isEmpty() && book.isLocal) {
-            runCatching { FileBook.getChapterList(book) }.onSuccess { fresh ->
-                if (fresh.isNotEmpty()) {
-                    appDb.bookChapterDao.delByBook(book.bookUrl)
-                    appDb.bookChapterDao.insert(*fresh.toTypedArray())
-                    appDb.bookDao.update(book)
-                    list = fresh
-                }
+            val oldBook = book.copy()
+            val fresh = BookChapterLoader.fetchCatalog(book, null)
+            if (fresh.isNotEmpty()) {
+                return BookChapterLoader.commitCatalog(
+                    oldBook = oldBook,
+                    book = book,
+                    chapters = fresh,
+                    onlyIfEmpty = true,
+                )
             }
         }
         return list

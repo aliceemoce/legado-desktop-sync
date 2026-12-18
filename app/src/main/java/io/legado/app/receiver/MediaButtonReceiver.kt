@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.Intent
 import android.view.KeyEvent
 import io.legado.app.constant.EventBus
-import io.legado.app.help.LifecycleHelp
 import io.legado.app.help.config.AppConfig
 import io.legado.app.model.AudioPlay
 import io.legado.app.model.ReadAloud
@@ -15,6 +14,7 @@ import io.legado.app.ui.book.read.HeadlessReadAloud
 import io.legado.app.ui.book.read.ReadBookEvents
 import io.legado.app.ui.root.AppNavigatorProviders
 import io.legado.app.ui.root.AppRoute
+import io.legado.app.ui.root.isAudioPage
 import io.legado.app.utils.LogUtils
 import io.legado.app.utils.postEvent
 
@@ -112,9 +112,9 @@ class MediaButtonReceiver : BroadcastReceiver() {
                     // break
                 }
 
-                // AudioPlay 已下沉为共享路由, 栈顶为该路由时由页面响应媒体键事件
+                // AudioPlay/AudioDirect 在栈顶时由页面响应媒体键事件
                 // getOrNull: 广播接收器在无界面 (仅前台服务) 时也会收到媒体键
-                AppNavigatorProviders.getOrNull()?.currentRoute is AppRoute.AudioPlay ->
+                AppNavigatorProviders.getOrNull()?.currentRoute?.isAudioPage == true ->
                     postEvent(EventBus.MEDIA_BUTTON, true)
 
                 // Reader 阅读页在栈顶时由页面响应媒体键事件 (对照原版 ReadBookActivity 分支
@@ -122,11 +122,10 @@ class MediaButtonReceiver : BroadcastReceiver() {
                 AppNavigatorProviders.getOrNull()?.currentRoute is AppRoute.Reader ->
                     ReadBookEvents.postMediaButton(true)
 
-                else -> if (AppConfig.mediaButtonOnExit || LifecycleHelp.activitySize() > 0 || !isMediaKey) {
+                else -> {
                     ReadAloud.upReadAloudClass()
-                    // 无活动阅读页时从最近阅读的书无头准备正文并起朗读 (对照原版 else 分支的
-                    // lastReadBook → initData + clearTextChapter + loadContent{readAloud}, 不打开阅读页);
-                    // 阅读实例已挂接时由它接手开播/交页面切换
+                    // 无活动阅读页时从"最近媒体播放"记录的书无头起播 (朗读或有声书),
+                    // 不打开阅读页; 阅读实例已挂接时由它接手开播/交页面切换
                     HeadlessReadAloud.start()
                 }
             }

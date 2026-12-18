@@ -8,6 +8,7 @@ import io.legado.app.model.webBook.ExploreOptionUiState
 import io.legado.app.ui.root.ScreenModel
 import io.legado.app.ui.root.screenModelScope
 import io.legado.app.utils.FlowBus
+import io.legado.app.utils.ignoreError
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -22,8 +23,9 @@ import kotlinx.coroutines.launch
  * 对照 app 端 [io.legado.app.ui.main.home.HomeTabState] + HomeViewModel 的数据流:
  * - 6 个 LiveData Observer → tabs 用 StateFlow, 5 个事件用 SharedFlow collector
  * - onPageVisible/onPageChanged/refreshTab/loadInfinite 直接转发到 [viewModelShared]
- * - openManageSection/openManageTab 只翻转 [manageSectionOf]/[manageTab] 状态,
- *   由 MainRoute 据此弹 shared Compose 对话框 (HomeSectionManageDialog/HomeTabManageDialog)
+ * - openAddSection/openManageSection/openManageTab 只翻转 [addSectionOf]/[manageSectionOf]/[manageTab]
+ *   状态, 由 MainRoute 据此弹 shared Compose 对话框 (HomeSectionAddDialog/HomeSectionManageDialog/
+ *   HomeTabManageDialog)
  * - HomePageVisible 内 tabSections.getOrPut → StateFlow.update 幂等写入
  *
  * 事件总线 (HOME_TAB/HOME_SECTION) 对照 HomeFragment/HomeTabFragment 的 observeEvent:
@@ -54,13 +56,21 @@ class HomeScreenModel : ScreenModel, HomeUiActions {
     )
     val state: StateFlow<HomeUiState> = _state.asStateFlow()
 
-    /** "管理展示项"对话框的目标 tab (非 null 即显示); 由 MainRoute 订阅后弹 shared 对话框 */
+    /** "添加栏目"流程对话框的目标 tab (非 null 即显示); 由 MainRoute 订阅后弹 shared 对话框 */
+    private val _addSectionOf = MutableStateFlow<String?>(null)
+    val addSectionOf: StateFlow<String?> = _addSectionOf.asStateFlow()
+
+    /** "栏目管理"对话框的目标 tab (非 null 即显示); 由 MainRoute 订阅后弹 shared 对话框 */
     private val _manageSectionOf = MutableStateFlow<String?>(null)
     val manageSectionOf: StateFlow<String?> = _manageSectionOf.asStateFlow()
 
-    /** "管理分组"对话框是否显示; 由 MainRoute 订阅后弹 shared 对话框 */
+    /** "分组管理"对话框是否显示; 由 MainRoute 订阅后弹 shared 对话框 */
     private val _manageTab = MutableStateFlow(false)
     val manageTab: StateFlow<Boolean> = _manageTab.asStateFlow()
+
+    /** 长按 tab 编辑的目标分组标题 (非 null 即显示); 由 MainRoute 弹 shared 对话框 */
+    private val _editTab = MutableStateFlow<String?>(null)
+    val editTab: StateFlow<String?> = _editTab.asStateFlow()
 
     init {
         observeViewModelShared()
@@ -97,7 +107,8 @@ class HomeScreenModel : ScreenModel, HomeUiActions {
             _state.update {
                 it.copy(
                     sectionBooks = it.sectionBooks + (key to books),
-                    sectionError = it.sectionError + (key to false),
+                    // 成功即无错: 不保留错误键 (空串不是"无错"的表达)
+                    sectionError = it.sectionError - key,
                 )
             }
         }
@@ -123,11 +134,11 @@ class HomeScreenModel : ScreenModel, HomeUiActions {
 
     /** sectionErrorChangedFlow: 加载失败, 置 error + 清 loading (对照 HomeTabState.onSectionError) */
     private fun observeSectionError() = scope.launch {
-        viewModelShared.sectionErrorChangedFlow.collect { (tabTitle, sectionId) ->
-            val key = homeSectionKey(tabTitle, sectionId)
+        viewModelShared.sectionErrorChangedFlow.collect { event ->
+            val key = homeSectionKey(event.tabTitle, event.sectionId)
             _state.update {
                 it.copy(
-                    sectionError = it.sectionError + (key to true),
+                    sectionError = it.sectionError + (key to event.message),
                     sectionLoading = it.sectionLoading + (key to false),
                 )
             }
@@ -161,7 +172,7 @@ class HomeScreenModel : ScreenModel, HomeUiActions {
 
     private fun observeSectionNotice() = scope.launch {
         viewModelShared.sectionNoticeFlow.collect {
-            runCatching { Toasters.get().toast("参数选择已失效，已按默认值刷新") }
+            ignoreError { Toasters.get().toast("参数选择已失效，已按默认值刷新") }
         }
     }
 
@@ -234,24 +245,44 @@ class HomeScreenModel : ScreenModel, HomeUiActions {
         _state.update { it.copy(currentPage = page) }
     }
 
-    /** 打开"管理展示项"对话框: 置状态由 MainRoute 弹窗 (对照 HomeTabState.openManageSection) */
+    /** 打开"添加栏目"流程对话框: 固定当前分组, 由 MainRoute 弹窗 */
+    override fun openAddSection() {
+        _addSectionOf.value = currentTabTitle() ?: return
+    }
+
+    /** 打开"栏目管理"对话框: 置状态由 MainRoute 弹窗 (对照 HomeTabState.openManageSection) */
     override fun openManageSection() {
         _manageSectionOf.value = currentTabTitle() ?: return
     }
 
-    /** 打开"管理分组"对话框: 置状态由 MainRoute 弹窗 (对照 HomeTabState.openManageTab) */
+    /** 打开"分组管理"对话框: 置状态由 MainRoute 弹窗 (对照 HomeTabState.openManageTab) */
     override fun openManageTab() {
         _manageTab.value = true
     }
 
-    /** 关闭"管理展示项"对话框 */
+    /** 长按 tab: 打开该分组的编辑对话框 (重命名/删除) */
+    override fun openEditTab(title: String) {
+        _editTab.value = title
+    }
+
+    /** 关闭"添加栏目"流程对话框 */
+    fun closeAddSection() {
+        _addSectionOf.value = null
+    }
+
+    /** 关闭"栏目管理"对话框 */
     fun closeManageSection() {
         _manageSectionOf.value = null
     }
 
-    /** 关闭"管理分组"对话框 */
+    /** 关闭"分组管理"对话框 */
     fun closeManageTab() {
         _manageTab.value = false
+    }
+
+    /** 关闭长按编辑对话框 */
+    fun closeEditTab() {
+        _editTab.value = null
     }
 
     /** 下拉刷新该 tab (对照 HomeTabState.refreshTab) */
@@ -301,7 +332,7 @@ class HomeScreenModel : ScreenModel, HomeUiActions {
         }
     }
 
-    /** 当前选中 tab 的标题; 用于"管理展示项"快捷入口 (对照 HomeTabState.currentTabTitle) */
+    /** 当前选中 tab 的标题; 用于栏目管理/添加栏目等入口 (对照 HomeTabState.currentTabTitle) */
     private fun currentTabTitle(): String? {
         val st = _state.value
         return st.tabs.getOrNull(st.currentPage)?.title

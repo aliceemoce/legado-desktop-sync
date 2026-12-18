@@ -4,10 +4,16 @@ import kotlinx.coroutines.Job
 
 import io.legado.app.constant.AppLog
 import io.legado.app.constant.AppPattern
+import io.legado.app.constant.BookType
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookChapter
 import io.legado.app.exception.TocEmptyException
+import kotlinx.coroutines.CancellationException
 import io.legado.app.help.book.ContentProcessorProviders
+import io.legado.app.help.book.isAudio
+import io.legado.app.help.book.isLocal
+import io.legado.app.help.book.isType
+import io.legado.app.help.book.isVideo
 import io.legado.app.help.i18n.AppStringKey
 import io.legado.app.help.i18n.appString
 import io.legado.app.lib.webdav.WebDav
@@ -61,19 +67,34 @@ object FileBook : BaseFileBook {
 
     private val accessor get() = FileBookProviders.get()
 
-    fun Book.getHandler(): BaseFileBook = accessor.getHandler(this)
+    /** 本地媒体/漫画目录书: 源是一整个目录, 章节/页面按目录引用现场列举。 */
+    private fun Book.isMediaDir(): Boolean = isLocal && isType(BookType.mediaDir)
+
+    fun Book.getHandler(): BaseFileBook =
+        if (isMediaDir()) MediaDirFileBook else accessor.getHandler(this)
 
     fun isBookFile(fileName: String): Boolean = AppPattern.bookFileRegex.matches(fileName)
 
     // 注: Kotlin/Native 要求 override 与父声明的 @Throws 过滤器一致,
     // BaseFileBook.getChapterList 无 @Throws, 故此处不能单独标注 (仍会抛 TocEmptyException)。
-    override fun getChapterList(book: Book): ArrayList<BookChapter> {
-        val chapters = book.getHandler().getChapterList(book)
+    override fun getChapterList(book: Book): ArrayList<BookChapter> = getChapterList(book, null)
+
+    override fun getChapterList(book: Book, charset: String?): ArrayList<BookChapter> {
+        // 音视频书的一集就是它自己的文件: 没有可解析的文本/压缩包结构, 不得交文件解析器
+        // (目录书按目录引用列举章节, 不落单文件特例)
+        val chapters = if (book.isLocal && (book.isVideo || book.isAudio) && !book.isMediaDir()) {
+            arrayListOf(BookChapter(url = book.bookUrl, title = book.name, bookUrl = book.bookUrl))
+        } else {
+            book.getHandler().getChapterList(book, charset)
+        }
         if (chapters.isEmpty()) {
             throw TocEmptyException(appString(AppStringKey.chapter_list_empty))
         }
         // 去重按 url 判身份 (BookChapter 已改结构相等, LinkedHashSet 会漏折叠同 url 的重复章节)
         val list = ArrayList(chapters.distinctBy { it.url })
+        if (book.readConfig?.reverseToc == true) {
+            list.reverse()
+        }
         val replaceRules = ContentProcessorProviders.get().getTitleReplaceRules(book)
         val useReplaceRule = book.getUseReplaceRule()
         list.forEachIndexed { index, bookChapter ->
@@ -91,6 +112,8 @@ object FileBook : BaseFileBook {
     }
 
     override fun getContent(book: Book, chapter: BookChapter): String? {
+        // 音视频书的章节地址即播放地址 (解析由播放侧归一; 目录书走目录解析, 卷章无正文)
+        if (book.isLocal && (book.isVideo || book.isAudio) && !book.isMediaDir()) return chapter.url
         return try {
             book.getHandler().getContent(book, chapter)
         } catch (e: Exception) {
@@ -115,6 +138,12 @@ object FileBook : BaseFileBook {
 
     fun importLocalFile(uriStr: String, parent: Job? = null): Book =
         accessor.importLocalFile(uriStr, parent)
+
+    /** 导入本地媒体/漫画目录 (目录引用即 bookUrl, 不复制媒体文件)。 */
+    suspend fun importLocalMediaDir(
+        dirRef: String,
+        dirType: LocalMediaDirType,
+    ): Book = FileBookLocalImportShared.importLocalMediaDir(dirRef, dirType)
 
     fun deleteBook(book: Book, deleteOriginal: Boolean) =
         accessor.deleteBook(book, deleteOriginal)
@@ -156,7 +185,61 @@ object FileBook : BaseFileBook {
         webDav, serverID, name, path, size, lastModify, downloadFile
     )
 
+    /**
+     * 列出书架书对应的压缩包里的书文件 (只读中央目录, 不下载整包)。
+     *
+     * @param archiveSize 包字节数 (取目录列表已带的大小): 中央目录定位靠文件尾, 缺它只能从
+     *   文件头找 EOCD, 远程包必然找不到
+     * @return null = 包打不开 (定位不到/容器不支持/读取失败), 空列表 = 包能开但没有书文件
+     */
+    suspend fun listArchiveBookFiles(
+        book: Book,
+        archiveSize: Long,
+    ): List<FileBookRemoteImportShared.ArchiveBookFile>? =
+        FileBookRemoteImportShared.listArchiveBookFiles(book, archiveSize)
+
+    /**
+     * 取出书架书对应的压缩包里的指定条目字节 (按区间只取该条目), 返回前容器已关闭。
+     *
+     * 供“点开压缩包选读包内另一本”使用; 取不到包或条目时返回 null。
+     *
+     * @param archiveSize 包字节数 (取目录列表已带的大小)
+     */
+    suspend fun materializeArchiveEntry(
+        book: Book,
+        entryName: String,
+        archiveSize: Long,
+    ): FileBookRemoteImportShared.MaterializedEntry? =
+        FileBookRemoteImportShared.materializeArchiveEntry(book, entryName, archiveSize)
+
+    /** 把已物化的包内条目落盘并导入落库 (保存位置类失败时调用方可只重做这一步)。 */
+    suspend fun saveArchiveEntry(
+        entry: FileBookRemoteImportShared.MaterializedEntry,
+    ): Book = FileBookRemoteImportShared.saveArchiveEntry(entry)
+
     fun getCoverPath(bookUrl: String): String = accessor.getCoverPath(bookUrl)
+
+    /**
+     * 生成媒体书 (音频/视频) 封面: 内嵌封面优先, 视频无内嵌时取首帧。
+     *
+     * 封面落既有封面缓存 (与 cbz/epub 同一路径规则), 成功后书籍封面字段指向该缓存;
+     * 取不到图返回 false 且不改书籍状态, 界面照旧回落默认封面。
+     */
+    fun upMediaCover(book: Book): Boolean {
+        val coverUrl = getCoverPath(book.bookUrl)
+        return try {
+            val extracted = accessor.extractMediaCover(
+                book.bookUrl, resolveStoredLocalPath(coverUrl)
+            )
+            if (extracted) book.coverUrl = coverUrl
+            extracted
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // 取封面失败只影响封面, 不阻断导入 (授权失效等情形同样按无封面处理)
+            false
+        }
+    }
 
     /**
      * 从文件分析书籍必要信息（书名 作者等）。

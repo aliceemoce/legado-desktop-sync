@@ -24,28 +24,16 @@ val enableIosTarget = providers.gradleProperty("enableIosTarget").orNull?.toBool
 val enableOhosTarget = providers.gradleProperty("enableOhosTarget").orNull?.toBoolean() ?: false
 val composeVersion = libs.versions.cmp.get()
 
-// CPF fork 只发布 Android/iOS/OHOS 变体, 不发布 Desktop JVM 变体 (与 :shared 同款策略)。
-// enableOhosTarget 时 settings 把 catalog 的 cmp/lifecycleMultiplatform 整体切到 fork 版本,
-// 非 ohos 目标 (jvm/android) 的依赖解析也会拿到 fork 版本, 触发
-// "KMP Dependencies Resolution Failure ... Unresolved platforms: [jvm]"。
-// 对策: 非 ohos 配置把 fork 版本重写回官方基线主版本 (1.9.2-0.5.0-25 → 1.9.2,
-// 2.9.4-0.5.0-25 → 2.9.4); ohos 配置保持 fork 版本 (root build.gradle.kts 的
-// eachDependency 已对 ohos 配置统一强制 fork 版本)。
+// CPF fork 只发布 Android/iOS/OHOS 变体, 不发布 Desktop JVM 变体。
+// 非 ohos 配置的 CMP 版本回退已由根 build.gradle.kts 统一处理；此处保留根脚本未覆盖的
+// org.jetbrains.androidx (lifecycle) 非 ohos 回退。
 if (enableOhosTarget) {
     val forkCatalog = extensions.getByType<VersionCatalogsExtension>().named("libs")
-    val forkComposeVersion =
-        forkCatalog.findVersion("composeMultiplatform-ohos").get().requiredVersion
     val forkLifecycleVersion =
         forkCatalog.findVersion("androidx-ohos").get().requiredVersion
     configurations.configureEach {
         if (name.contains("ohos", ignoreCase = true)) return@configureEach
         resolutionStrategy.eachDependency {
-            if (requested.group.startsWith("org.jetbrains.compose") &&
-                requested.version == forkComposeVersion
-            ) {
-                useVersion(forkComposeVersion.substringBefore("-"))
-                because("CPF does not publish Desktop JVM variants; non-ohos targets use the official base version")
-            }
             if (requested.group.startsWith("org.jetbrains.androidx") &&
                 requested.version == forkLifecycleVersion
             ) {
@@ -64,6 +52,7 @@ fun KotlinDependencyHandler.sharedJvmAndroidDeps() {
     api(project(":modules:quickjs"))
     api(sharedLibs.findLibrary("okhttp").get())
     implementation(sharedLibs.findLibrary("coil3-network-okhttp").get())
+    implementation(sharedLibs.findLibrary("zxing-core").get())
 }
 
 kotlin {
@@ -71,7 +60,11 @@ kotlin {
 
     android {
         namespace = "io.legado.ui"
-        compileSdk = 37
+        compileSdk {
+            version = release(37) {
+                minorApiLevel = 1
+            }
+        }
         minSdk = 24
         // compose.resources 需要 assets 接入 (与 :shared 同款机制)
         androidResources.enable = true
@@ -91,13 +84,21 @@ kotlin {
                     }
                     all {
                         linkerOpts("-L${nativeLibDir.absolutePath}", "-lquickjs", "-lsqlite3")
-                        optimized = false
+                        // release framework 开优化: debuggable=false 又不优化会被 KGP 判为
+                        // Incompatible Binary Configuration (既无优化也无调试符号); debug 二进制不变.
+                        // 代价: 全量 LTO 的 DevirtualizationAnalysis 峰值堆 >10g, 3 核 / 7G 的
+                        // 标准 macos runner 需据实测调低并行或换大内存 runner 才能过
+                        optimized = name == "releaseFramework"
                     }
                 }
                 // 方向请求的高版本 UIKit API 由 clang 编译 (弱链接), 见 src/cinterop/sceneorientation.def
                 compilations.getByName("main").cinterops {
                     create("sceneorientation") {
                         defFile(file("src/cinterop/sceneorientation.def"))
+                    }
+                    // 私有音量键开关 (BOOL setter) 的 Objective-C 桥, 见 src/cinterop/volumebuttons.def
+                    create("volumebuttons") {
+                        defFile(file("src/cinterop/volumebuttons.def"))
                     }
                 }
             }
@@ -118,7 +119,7 @@ kotlin {
                     if (buildType == NativeBuildType.RELEASE) {
                         // optimized=true 开 Kotlin 编译优化 pass, clang 走 clangOptFlags.ohos_arm64。
                         // -O3 在 16G 内存机器上 clang 指令选择 OOM (zipFiles 实测), 钉 -O2;
-                        // 配 10g daemon 堆过 K/N 后端 Devirtualization 分析。
+                        // OHOS Native 独立 JVM 的堆由根 Gradle 配置注入, 不受 org.gradle.jvmargs 控制。
                         // -Xbackend-threads 并行 LLVM codegen 提速; -fdata-sections 配合链接期
                         // --gc-sections 做死代码消除 (R8 对标)。
                         optimized = true
@@ -235,7 +236,7 @@ kotlin {
                 implementation(libs.androidx.sqlite.bundled)
                 // SvgRasterizer 的 jsvg 渲染 + skiko 编码
                 implementation(libs.jsvg)
-                implementation("org.jetbrains.skiko:skiko-awt:0.144.6")
+                implementation(libs.skiko.awt)
             }
         }
         val nativeMain = if (enableIosTarget || enableOhosTarget) {
@@ -255,10 +256,12 @@ kotlin {
                     implementation(libs.ktor.client.darwin)
                     implementation(libs.coil3.network.ktor3)
                 }
-                // 非 mac: sceneorientation cinterop (需本机 Apple SDK) 无法生成, 方向请求
-                // 由 iosWindowsCheckMain 源根的同签名 stub 顶替 (与 :data 的 KVO 观察器同款处理)。
+                // 非 mac: sceneorientation/volumebuttons cinterop (需本机 Apple SDK) 无法生成,
+                // 方向请求与 iOS 音量键输入宿主由 iosWindowsCheckMain 源根的同签名 stub 顶替
+                // (与 :data 的 KVO 观察器同款处理)。
                 if (!isMacHost) {
                     kotlin.exclude("io/legado/app/ui/IosSceneOrientation.kt")
+                    kotlin.exclude("io/legado/app/ui/compose/platform/IosVolumeKeyInputHost.kt")
                     kotlin.srcDir("src/iosWindowsCheckMain/kotlin")
                 }
             }
@@ -277,7 +280,7 @@ kotlin {
                 dependsOn(sharedUiMain)
                 dependsOn(iosAndOhosUiMain!!)
                 dependencies {
-                    implementation("androidx.sqlite:sqlite-framework:2.7.0-alpha01-0.3.0")
+                    implementation(libs.androidx.sqlite.framework)
                     implementation(libs.ktor.client.core)
                     implementation(libs.ktor.client.cio)
                     // K/N 2.x link 检查: sharedLib.export 导出 compose export klib, 其依赖
@@ -315,19 +318,3 @@ kotlin {
     }
 }
 
-if (enableOhosTarget) {
-    // CPF fork CMP 1.9.2 的 sharedBounds/SharedTransitionLayout 仍带
-    // @ExperimentalSharedTransitionApi (官方 1.11 已转正), 而 sharedUiMain 是四端共享源码,
-    // 不能为鸿蒙单独加 @OptIn —— 只在这一条编译上开 opt-in (与旧 :shared 同款)。
-    tasks.matching { it.name == "compileKotlinOhosArm64" }.configureEach {
-        (this as? org.jetbrains.kotlin.gradle.tasks.KotlinNativeCompile)?.compilerOptions?.optIn
-            ?.addAll(
-                listOf(
-                    "androidx.compose.animation.ExperimentalSharedTransitionApi",
-                    // 本机 K/N 2.2.21 (CPF) 里 kotlin.time.Clock 仍带 ExperimentalTime,
-                    // CI 2.3.20 已转正, 故只在这条编译上开 opt-in。
-                    "kotlin.time.ExperimentalTime",
-                )
-            )
-    }
-}

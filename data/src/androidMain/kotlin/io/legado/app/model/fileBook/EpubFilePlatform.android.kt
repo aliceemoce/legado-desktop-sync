@@ -2,7 +2,7 @@ package io.legado.app.model.fileBook
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.ParcelFileDescriptor
@@ -11,6 +11,8 @@ import android.os.storage.StorageManager
 import android.system.ErrnoException
 import android.system.OsConstants
 import android.util.Log
+import androidx.annotation.RequiresApi
+import androidx.core.net.toUri
 import io.legado.app.constant.BookType
 import io.legado.app.data.entities.Book
 import io.legado.app.help.AppWebDavShared
@@ -21,6 +23,7 @@ import io.legado.app.lib.epublib.epub.EpubReader
 import io.legado.app.lib.epublib.util.zip.AndroidZipFile
 import io.legado.app.lib.webdav.WebDav
 import io.legado.app.lib.webdav.WebDavException
+import io.legado.app.utils.ignoreError
 import kotlinx.coroutines.runBlocking
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -69,17 +72,16 @@ actual class LocalEpubResource actual constructor(book: Book) {
     private fun openBookPfd(book: Book): ParcelFileDescriptor? {
         if (book.bookUrl.startsWith(BookType.webDavTag)) {
             val webDavUrl = book.getRemoteUrl()!!
-            val webdav = runCatching {
-                WebDav.fromPath(webDavUrl)
-            }.getOrElse {
-                AppWebDavShared.authorization?.let { auth ->
-                    WebDav(webDavUrl, auth)
-                } ?: throw WebDavException("Unexpected defaultBookWebDav")
-            }
+            // 带 serverID 的路径按该服务器解析 (失败原样抛出); 只有无 serverID 才回落默认配置
+            val webdav = AppWebDavShared.webDavForPath(webDavUrl)
+                ?: throw WebDavException("Unexpected defaultBookWebDav")
             val size = runBlocking { webdav.getWebDavFile()?.size } ?: 0L
             val context = epubApplicationContext
                 ?: error("epubApplicationContext not registered for webDav book: ${book.bookUrl}")
             val storageManager = context.getSystemService(StorageManager::class.java)
+            if (Build.VERSION.SDK_INT < 26) {
+                throw IOException("WebDAV EPUB requires Android 8.0 or later")
+            }
             val handlerThread = HandlerThread("WebDavPfd")
             handlerThread.start()
             return storageManager?.openProxyFileDescriptor(
@@ -88,7 +90,7 @@ actual class LocalEpubResource actual constructor(book: Book) {
                 Handler(handlerThread.looper)
             )
         }
-        val uri = Uri.parse(LocalBookLocators.get().getReadableFileRef(book) ?: book.bookUrl)
+        val uri = (LocalBookLocators.get().getReadableFileRef(book) ?: book.bookUrl).toUri()
         return when (uri.scheme) {
             "content" -> {
                 val context = epubApplicationContext
@@ -111,7 +113,7 @@ actual class LocalEpubResource actual constructor(book: Book) {
 
     /** 释放底层 AndroidZipFile (内部关闭 pfd), 幂等。 */
     actual fun close() {
-        zipFile?.let { runCatching { it.close() } }
+        zipFile?.let { ignoreError { it.close() } }
         zipFile = null
     }
 }
@@ -119,6 +121,7 @@ actual class LocalEpubResource actual constructor(book: Book) {
 /**
  * WebDav 代理文件描述符回调, 按 Range 请求流式读取远程文件 (对齐原 app 端同名类)。
  */
+@RequiresApi(26)
 private class WebDavPfdCallback(
     private val webDav: WebDav,
     private val size: Long,

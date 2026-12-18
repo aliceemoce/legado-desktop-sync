@@ -53,10 +53,6 @@ private var _okHttpClient: OkHttpClient? = null
 val okHttpClient: OkHttpClient
     get() = _okHttpClient ?: createOkHttpClient().also { _okHttpClient = it }
 
-fun recreateOkHttpClient(): OkHttpClient {
-    return createOkHttpClient().also { _okHttpClient = it }
-}
-
 private fun createOkHttpClient(): OkHttpClient {
     val specs = arrayListOf(
         ConnectionSpec.MODERN_TLS,
@@ -76,9 +72,7 @@ private fun createOkHttpClient(): OkHttpClient {
         .readTimeout(15, TimeUnit.SECONDS)
         .callTimeout(CHALLENGE_CALL_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         //.cookieJar(cookieJar = cookieJar)
-        .sslSocketFactory(SSLHelper.unsafeSSLSocketFactory, SSLHelper.unsafeTrustManager)
         .retryOnConnectionFailure(true)
-        .hostnameVerifier(SSLHelper.unsafeHostnameVerifier)
         .connectionSpecs(specs)
         .followRedirects(true)
         .followSslRedirects(true)
@@ -91,9 +85,6 @@ private fun createOkHttpClient(): OkHttpClient {
             } else if (request.header(AppConst.UA_NAME) == "null") {
                 builder.removeHeader(AppConst.UA_NAME)
             }
-            builder.addHeader("Keep-Alive", "300")
-            builder.addHeader("Connection", "Keep-Alive")
-            builder.addHeader("Cache-Control", "no-cache")
 
             val enableCookieJar = request.header(cookieJarHeader) != null
             // CookieManager 走 CookieJarBridgeHolder 注入; app 端在 App.onCreate 注册,
@@ -123,16 +114,11 @@ private fun createOkHttpClient(): OkHttpClient {
             progressResponse
         }
     // Cronet 走 CronetProviders 注入; app 端注册实现转发到 Cronet object,
-    // 桌面端不注册 (跳过 eventListener/loader/interceptor, 与裁剪版一致)。
+    // 桌面端不注册 (跳过 eventListener/interceptor, 与裁剪版一致)。
+    // 开关与引擎可用性由拦截器入口按请求判定, 此处只按平台是否注册实现挂载。
     val cronet = CronetProviders.get()
     cronet?.eventListener?.let { builder.eventListener(it) }
-    if (cronet?.enabled == true) {
-        if (cronet.installLoader()) {
-            cronet.interceptor?.let {
-                builder.addInterceptor(it)
-            }
-        }
-    }
+    cronet?.interceptor?.let { builder.addInterceptor(it) }
     builder.addInterceptor(DecompressInterceptor)
     return builder.build().apply {
         val okHttpName =

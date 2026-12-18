@@ -1,10 +1,7 @@
 package io.legado.app.help.image
 
 import androidx.compose.ui.graphics.ImageBitmap
-import io.legado.app.constant.PreferKey
 import io.legado.app.help.CommonLruCache
-import io.legado.app.help.config.AppConfigProviders
-import io.legado.app.help.config.PreferenceProviders
 import io.legado.app.help.image.DecodedBitmapCache.clear
 import io.legado.app.help.image.DecodedBitmapCache.put
 import kotlinx.atomicfu.locks.SynchronizedObject
@@ -18,8 +15,8 @@ import kotlinx.atomicfu.locks.synchronized
  * (desktop 4000px 图 ImageIO 全尺寸解码约 100-300ms CPU), 解码结果即抛。
  * 本缓存让同 URL 二次打开直接命中已解码位图, 零重复解码。
  *
- * 容量: 解码主表用现成 [CommonLruCache] 按字节裁剪（固定上限 [decodedBitmapCacheMaxBytes]，与正文
- * 图片设置无关）；超限从最久未用一端淘汰，单张即超限的图不留在表里。
+ * 容量: 解码主表用现成 [CommonLruCache] 按字节裁剪（固定上限 [decodedBitmapCacheMaxBytes]）；
+ * 超限从最久未用一端淘汰，单张即超限的图不留在表里。
  * 封面复用条目存在各端现有有界缓存里（三端 Coil 内存缓存 / 本端主表），不用独立额度。
  * 预算统计的是本进程内这几张表的强引用，不是全进程 PSS 或位图上限。
  *
@@ -33,12 +30,10 @@ import kotlinx.atomicfu.locks.synchronized
  * - [ImageBytesCache] (字节层): 本缓存在其之上, 只缓存解码结果, 字节缓存不变
  * - 封面管线: Android/Desktop/iOS 三端真封面走 Coil 自身内存/磁盘缓存, **不进解码主表**
  *   (那些条目只给大图 / 阅读背景 / 漫画的解码复用用); OHOS 无 Coil3, 真封面经
- *   [ImageBitmapLoader] 解码后落本主表, 由封面用途登记区分。例外两类由 [io.legado.app.ui.bookshelf.SharedCoverContent]
- *   在本类上手工挂账: ① **默认封面占位**位图挂进主表 (避免每条封面为占位再走一遍
- *   图片管线, key 额外拼上封面重载信号) —— 书籍与分组封面都挂; ② **真封面解码结果**挂进单列
- *   已登记的封面用途 (见 [peekCover] / [recordCover]), 让同一张封面在书架↔详情↔列表间
- *   同步取回, 首帧不再摆默认封面 —— 只有书籍封面挂 (分组封面无跨页复用方); 大图链路
- *   ([findByUrl]) 不读封面用途条目, 因为里面可能是按列表尺寸解的缩略图
+ *   [ImageBitmapLoader] 解码后落本主表, 由封面用途登记区分。默认封面占位由
+ *   [io.legado.app.ui.bookshelf.SharedCoverContent] 写入主表; 真封面用途由加载器登记到真实
+ *   请求缓存项, 供 [peekCover] 在书架↔详情↔列表之间同步取回。分组封面不登记;
+ *   大图链路 ([findByUrl]) 不读封面用途条目, 避免把缩略图当成高清图。
  *
  * 清缓存入口按语义分两档: 设置页"清缓存" ([io.legado.app.ui.route.OtherConfigRoute]) 清全部
  * ([clear]); 退出阅读的 `clearImageCache` 在 iOS/鸿蒙/桌面三端只清解码主表 ([clearDecoded])
@@ -101,14 +96,6 @@ object DecodedBitmapCache {
     /** 本解码表自身作为封面复用存储时的登记入口 (仅 OHOS 端使用)。 */
     internal fun decodeTableForWrite(): CoverReuseStore = tableForUse()
 
-    /** 按固定上限设置主表容量, 与主表建立/写入同一把 owner 锁。 */
-    fun applyBudget() {
-        synchronized(lock) {
-            // 建立/调整与发布在同一锁内, 并发首次使用不会各建一份 LRU
-            tableLocked().resize(decodedBitmapCacheMaxBytes.toInt())
-        }
-    }
-
     /**
      * URL 级封面查询: 调用方不知道来源与分区。
      *
@@ -131,18 +118,7 @@ object DecodedBitmapCache {
         return CoverReuseEntry.peekQualified(store, url, origin, persistent)
     }
 
-    /**
-     * URL 级封面登记: 来源与分区都未给出, 按未知范围登记。
-     *
-     * 只有真实的封面消费点调用它; 背景/头像/默认封面等通用解码走 [put], 不标封面用途。
-     */
-    fun recordCover(url: String, bitmap: ImageBitmap) {
-        if (url.isEmpty()) return
-        val store = io.legado.app.help.image.coverReuseStoreForWrite()
-        CoverReuseEntry.recordByUrl(store, url, bitmap)
-    }
-
-    /** 身份级实际封面登记: 逻辑地址 + 真实来源 (null = 无来源) + 真实分区。 */
+    /** 已登记封面复用: 同步取回首帧, 成功加载后关联到本端的真实缓存项。 */
     fun recordCover(url: String, origin: String?, persistent: Boolean, bitmap: ImageBitmap) {
         if (url.isEmpty()) return
         val store = io.legado.app.help.image.coverReuseStoreForWrite()
@@ -169,49 +145,18 @@ object DecodedBitmapCache {
 }
 
 /**
- * 图片缓存预算的来源与分摊。
+ * 正文内嵌图片表预算 ([BodyImageStore] 持有的字节上限), 固定 50MiB。
  *
- * 正文内嵌图表预算 ([bodyImageCacheMaxBytes], 由 [BodyImageStore] 持有) 取设置项
- * `bitmapCacheSize` (MB, 默认 50) 全额, 用户改这一项只影响正文表。
- *
- * 非正文解码位图主表预算是固定独立上限 ([decodedBitmapCacheMaxBytes], 200MiB), 不随正文设置变化;
- * 该表也承载 OHOS 端真封面复用条目, 两者共用这一个上限。
- * 三端真封面复用进各端 Coil 自身的内存缓存, 沿用其默认预算, 不受正文设置影响。
- *
- * 各表上限相加也不是全进程图片占用, 更不是 PSS / 位图上限。
+ * 各表上限相加不是全进程图片占用, 更不是 PSS / 位图上限。
  */
-internal val bitmapCacheMaxBytes: Long
-    get() = AppConfigProviders.get().bitmapCacheSize.coerceIn(1, 1024) * 1024L * 1024L
-
-/** 正文图片表预算: 设置值全额 ([BodyImageStore] 的字节上限)。 */
-internal val bodyImageCacheMaxBytes: Long
-    get() = bitmapCacheMaxBytes
-
-/** 进程级解码位图主表预算: 固定 200MiB, 与正文设置无关。 */
-internal val decodedBitmapCacheMaxBytes: Long
-    get() = 200L * 1024 * 1024
-
-private val budgetLock = SynchronizedObject()
-private var budgetObserved = false
+internal val bodyImageCacheMaxBytes: Long = 50L * 1024 * 1024
 
 /**
- * 安装正文预算订阅: 正文设置项改动后正文图片表立即按新上限裁剪, 不等下一张图插入。
+ * 进程级解码位图主表预算, 固定 200MiB。
  *
- * 宿主启动期装一次 (见 [registerReaderImageResolver]), 之后不再增删; 装完立即对齐一次当前设置,
- * 以影响进程启动后先写入的条目。重复调用不重复注册。
+ * 该表同时承载 OHOS 端真封面复用条目; 三端真封面复用进各端 Coil 自身内存缓存, 沿用其预算。
  */
-internal fun observeBitmapCacheBudget() {
-    synchronized(budgetLock) {
-        if (budgetObserved) return
-        budgetObserved = true
-    }
-    PreferenceProviders.get().addPreferenceChangeListener { key ->
-        if (key.isEmpty() || key == PreferKey.bitmapCacheSize) {
-            bodyImageStore().applyBudget()
-        }
-    }
-    bodyImageStore().applyBudget()
-}
+internal val decodedBitmapCacheMaxBytes: Long = 200L * 1024 * 1024
 
 /** 位图占用字节 (ARGB_8888 口径, 对照原版 ensureLruCacheSize 的 byteCount)。 */
 internal fun ImageBitmap.byteSize(): Long = width.toLong() * height.toLong() * 4L

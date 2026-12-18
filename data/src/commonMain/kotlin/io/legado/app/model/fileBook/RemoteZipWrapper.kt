@@ -34,18 +34,31 @@ class RemoteZipWrapper(
     private fun getMeta() = synchronized(lock) { core.ensureMeta() }
 
     override fun getEntry(name: String) = getMeta()[name]?.entry
+
+    override fun displayName(entry: ZipEntry) = getMeta()[entry.name]?.entry?.displayName
     fun getEntryOffset(name: String) = getMeta()[name]?.entryOffset
     fun preload() = getMeta()
 
+    /** @return true = 缓存可用; false = 旧缓存缺展示名, 调用方应走冷路径重新解析 */
     fun restore(eocd: Long, central: Long, es: List<ZipEntry>) = core.restore(eocd, central, es)
 
     override fun entries() = getMeta().values.map { it.entry }
 
     override fun close() = core.close()
 
-    override fun getInputStream(entry: ZipEntry): InputStream {
+    override fun getInputStream(entry: ZipEntry): InputStream = getInputStream(entry, null)
+
+    /**
+     * 读 entry 内容, [onBytes] 非空时按 (该 entry 已读字节, 该 entry 压缩字节总量) 回调进度。
+     */
+    fun getInputStream(entry: ZipEntry, onBytes: ((Long, Long) -> Unit)?): InputStream {
         val m = getMeta()[entry.name] ?: throw NoSuchElementException(entry.name)
-        val bytes = core.readDecompressed(m)
+        // 无回调走无进度分支: 传非空 lambda 会白跑首读的窥视/Range 进度计算
+        val bytes = if (onBytes == null) {
+            core.readDecompressed(m, null)
+        } else {
+            core.readDecompressed(m) { read, total -> onBytes.invoke(read, total) }
+        }
         return bytes.toInputStream()
     }
 }

@@ -18,6 +18,7 @@ import io.legado.app.help.crash.NativeCrashLogWriter
 import io.legado.app.help.file.registerIosAppFilesDir
 import io.legado.app.help.file.registerNativeFileDownloader
 import io.legado.app.help.http.registerIosBackstageWebView
+import io.legado.app.help.http.registerIosChallengeSolver
 import io.legado.app.help.image.IosImageOps
 import io.legado.app.help.image.NativeBitmapProvider
 import io.legado.app.help.image.registerIosBookImageLoader
@@ -40,7 +41,6 @@ import io.legado.app.help.service.registerIosBackgroundTasks
 import io.legado.app.help.service.registerIosCacheBookServiceNotifications
 import io.legado.app.help.service.registerIosServiceLauncher
 import io.legado.app.help.service.registerNativeUpdateBookCallback
-import io.legado.app.help.source.registerNativeSourceHelpAccessor
 import io.legado.app.help.source.registerNativeSourceProviders
 import io.legado.app.help.source.registerNativeVerificationUiProvider
 import io.legado.app.help.storage.registerNativeBackupRestoreHook
@@ -86,17 +86,16 @@ private var providersRegistered = false
  *
  * 注册顺序约束 (与 desktop Main.kt / registerOhosProviders 对齐):
  * 1. registerIosAppFilesDir 最先 (其他 provider 持久化目录依赖 AppFilesDirs)
- * 1.05 字符串通道须排在 Toaster 之前, Toaster 须在 registerNativeAppLogHost 之前
+ * 1.06 Toaster 须在 registerNativeAppLogHost 之前
  *    (AppLog 的 toast 出口走 Toasters, 晚于 host 注册则初始化期 `AppLog.put(toast = true)`
- *    直接抛 (Toasters 未注册); IosToaster 只依赖 UIKit, 按钮文案经 syncGetString 查
- *    composeResources, 故字符串通道须排在 Toaster 之前)
+ *    直接抛 (Toasters 未注册))
  * 2. registerIosPreferenceProvider 在 registerNativeAppLogHost 之前 (log host 的 recordLog 门直读
  *    PreferenceProviders), 也在 AppConfigAccessor 之前 (委托 PreferenceProvider)
  * 3. registerNativeHttpProvider 在数据库/书籍缓存之前
  * 4. registerIosDatabaseDriver / BookStorage / BookImageStorage / LocalBookLocator 在文件目录之后
  *    (路径从 AppFilesDirs 派生)
- * 5. AppDbAccessor / BookHelpAccessor / SourceHelpAccessor / SourceCacheProvider /
- *    FileCacheProvider 在数据库之后; SourceCache 未注册时 JS cache.get/put 失败被
+ * 5. AppDbAccessor / BookHelpAccessor / SourceCacheProvider / FileCacheProvider 在数据库之后;
+ *    SourceCache 未注册时 JS cache.get/put 失败被
  *    runCatching 吞掉 (书源变量缓存失效), FileCache 未注册时文件层抛 IllegalStateException
  * 6. registerNativeJsEngines 在任何 JS eval / JsBindings 构造之前 (未注册会 checkNotNull 失败)
  * 7. registerIosSystemTtsEngine 在 JsEngines 之后; UpdateBookCallback 须在 Toaster +
@@ -126,15 +125,15 @@ fun registerIosProviders() {
     registerIosAppFilesDir()
 
     // 1.05 字符串 provider (syncGetString 与 appString 两条同步通道: model/help 层异常、
-    // 翻页边界提示、Toaster 按钮文案等; 未注册时两条通道均返回 key 名, 运行期可见为
+    // 翻页边界提示等; 未注册时两条通道均返回 key 名, 运行期可见为
     // "no_prev_page" 之类原始 key。零平台依赖顺序无关, 只须在任何取值调用之前)
     registerComposeStringProviders()
     // 规则订阅每日自动更新的导入实现 (复用 :ui 的导入链, 见 RuleSubAutoUpdateHook)
     registerUiRuleSubAutoUpdateHook()
 
     // 1.06 Toaster (须在 AppLog 宿主之前: AppLog.put(toast = true) 的 toast 出口走 Toasters,
-    // 晚注册则初始化期的提示直接抛; IosToaster 只依赖 UIKit, 拿不到 vc 时 NSLog 兜底。
-    // 按钮文案走 syncGetString("ok"), 故须在字符串通道注册之后)
+    // 晚注册则初始化期的提示直接抛。提示呈现由 Compose 根上的 UiToastHost 负责,
+    // 启动早期投递的消息留在单槽里, 首帧后照常显示)
     registerIosToaster()
 
     // 1.07 Preference provider (须在 AppLog 宿主之前: 宿主的 recordLog 门直读 PreferenceProviders,
@@ -215,13 +214,9 @@ fun registerIosProviders() {
     // BookHelpAccessor: 委托 BookStorageProviders.saveText 落盘章节正文 (供 BookContent 用)
     // ContentProcessorAccessor: 复用 commonMain 的 ContentProcessorShared 提供完整正文处理
     // (替换规则 / 简繁 / 段落重排 / 去重标题, 依赖 AppDbProviders 已就绪)
-    // SourceHelpAccessor: nativeMain NativeSourceHelpAccessor (删源后 SourceConfig.removeSource +
-    // AppCacheManager.clearSourceVariables; ReadBook/AudioPlay 内存缓存快捷路径无对应单例故返回 null,
-    // 由调用方回退 bookSourceDao 查询)
     registerIosAppDbAccessor()
     registerNativeBookHelpAccessor()
     registerNativeContentProcessorAccessor()
-    registerNativeSourceHelpAccessor()
 
     // 6.5 缓存 provider (SourceCacheProvider + FileCacheProvider, 依赖 AppFilesDirs, 必须在 JS 引擎之前)
     // - SourceCacheProvider: 替代 app 端 CacheManager 的 cacheDao + LruCache 双层缓存 (iOS 端用
@@ -253,6 +248,10 @@ fun registerIosProviders() {
     // 7.3 后台 WebView (隐藏 WKWebView 异步桥; sourceRegex 资源嗅探无等价能力仍抛
     // UnsupportedOperationException 让调用方 runCatching 回退 HTTP; 须在任何 webView 规则解析之前)
     registerIosBackstageWebView()
+
+    // 7.4 Cloudflare 挑战求解通道 (离屏 WKWebView 轮询引擎 cookie; 未注册时挑战响应交回调用方,
+    // 须在任何书源请求之前)
+    registerIosChallengeSolver()
 
     // 7.5 BitmapProvider (CbzFile/EpubFile 封面提取用, 委托 IosImageOps 的 UIImage 解码/编码)
     // 必须在任何封面提取调用之前 (BitmapProviders 未注册时 get() 抛 IllegalStateException)

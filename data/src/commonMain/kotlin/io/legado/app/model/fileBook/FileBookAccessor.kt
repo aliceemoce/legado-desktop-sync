@@ -9,6 +9,20 @@ import io.legado.app.utils.InputStream
 import kotlin.concurrent.Volatile
 
 /**
+ * 目录书目录项 (一级子项)。
+ *
+ * [ref] 为平台可访问、可播放的引用: Android 是 SAF 文档 content:// 地址 (持久树授权覆盖),
+ * 其余端是 `file://` + 绝对路径。目录项自身也用同一形态回填, 递归列举直接把它传回 [FileBookAccessor.listDirChildren]。
+ */
+data class DirEntry(
+    val name: String,
+    val isDir: Boolean,
+    val ref: String,
+    val size: Long,
+    val lastModified: Long,
+)
+
+/**
  * FileBook / BaseFileBook 跨平台只读访问接口。
  *
  * app 端 [io.legado.app.model.fileBook.FileBook] 与 [BaseFileBook] 重 Android 依赖
@@ -79,6 +93,32 @@ interface FileBookAccessor {
         filter: ((String) -> Boolean)?,
     ): List<Book> = importFromArchive(archiveFileUri, saveFileName, filter)
 
+    /**
+     * 归档解包的逐条写盘钩子 (仅实际本地导入传入; 重新解包恢复走四参重载, 不传钩子)。
+     *
+     * [beforeSave] 在每本书 `saveBookFile` 之前调用, 携带按保存 API 同一目标解析规则得到的
+     * 目标引用 (将新建文档时为 null): 命中本请求已写目标或已上架书时抛出拒绝, 在覆盖之前中止。
+     * [afterSave] 带 `saveBookFile` 实际返回的存储引用, 供调用方做请求内目标占用跟踪
+     * (不依赖落库/导入时机)。
+     */
+    interface ArchiveSaveHook {
+        fun beforeSave(saveFileName: String, targetRef: String?)
+        fun afterSave(saveFileName: String, savedRef: String)
+    }
+
+    /**
+     * 带逐条写盘钩子的归档导入: 只由本地导入路径传 [hook]; 重新解包恢复用四参重载 (hook=null),
+     * 语义不变。默认实现忽略钩子并退回四参重载 (本端同包目标冲突已由选书 filter/落库前判重覆盖);
+     * Android SAF 的覆写在每条 `saveBookFile` 前后调用钩子。
+     */
+    fun importFromArchive(
+        archiveFileUri: String,
+        saveFileName: String?,
+        parent: Job?,
+        filter: ((String) -> Boolean)?,
+        hook: ArchiveSaveHook?,
+    ): List<Book> = importFromArchive(archiveFileUri, saveFileName, parent, filter)
+
     /** 导入本地文件 (对应 `FileBook.importLocalFile`)。Uri 传 String 形式。 */
     fun importLocalFile(uriStr: String): Book
 
@@ -121,6 +161,27 @@ interface FileBookAccessor {
      * 其余端保存返回值已是存储引用, 默认恒等。
      */
     fun normalizeBookRef(uriStr: String): String = uriStr
+
+    /**
+     * 保存文件名对应的现有书籍引用 (仅用于写前判重, 不创建/不截断文件)。
+     *
+     * 返回可直接与 `Book.bookUrl` / `bookDao.getBook(bookUrl)` 比较的存储引用；
+     * 文件尚不存在且平台能给出确定性落点时也可返回预测引用。
+     * 返回 null 只表示"确定无法查到同名目标" (未设置保存位置, 或 SAF 确实没有同名文档);
+     * 查找/权限/Provider 异常必须原样上抛, 不得折叠成 null —— 否则写前判重的 bookUrl 键会被绕过,
+     * 落盘可能先覆盖已上架书籍的目标。
+     * 本地导入的写前判重在 null 时改用落盘文件名的 name+author 键
+     * ([FileBookRemoteImportShared.requireNoDuplicateBeforeSave]); 保存后仍由统一判重收口。
+     */
+    fun bookFileRef(fileName: String): String? = null
+
+    /**
+     * 目标引用的稳定身份 (仅用于**本请求内**的目标占用比较, 不落库、不参与判重键/文案)。
+     * 默认即引用本身 (路径形态的各端保存返回与查找构造同一字符串);
+     * Android SAF 覆写为 authority + documentId, 把同一文档的 tree/非 tree 两种 content URI 归一
+     * (保存返回值的 URI 形态由 Provider 决定, 与查找构造的 tree URI 字符串不同但指向同一文档)。
+     */
+    fun bookRefIdentity(ref: String): String = ref
 
     /**
      * 保存本地文件路径到书籍文件 (对应 `FileBook.saveBookFile(File(filePath).inputStream(), fileName)`)。
@@ -168,8 +229,56 @@ interface FileBookAccessor {
     /** 获取封面缓存路径 (对应 `FileBook.getCoverPath`)。 */
     fun getCoverPath(bookUrl: String): String
 
+    /**
+     * 从本地媒体文件生成书籍封面 (内嵌封面优先, 视频无内嵌时取首帧), 写成 [destPath] 的 JPEG。
+     *
+     * 只做图片提取与编码: 封面路径、落库与默认封面回退归
+     * [io.legado.app.model.fileBook.FileBook.upMediaCover]。默认实现即"本端无媒体封面能力",
+     * 恒返回 false (这些端的媒体书按默认封面显示)。
+     */
+    fun extractMediaCover(fileRef: String, destPath: String): Boolean = false
+
+    /**
+     * 从**远端媒体** (直链 + 请求头) 生成书籍封面: 内嵌封面优先, 视频无内嵌时取首帧, 写成 [destPath] 的 JPEG。
+     *
+     * 与 [extractMediaCover] 同一产物、同一回退界面, 区别只在于数据源是带认证头的远端地址:
+     * 实现走平台媒体框架的 URL 入口, 按需区间读取 (不下载整份文件)。
+     * 默认实现即"本端没有远端媒体取图入口", 恒返回 false (远端视频书按默认封面显示)。
+     */
+    fun extractRemoteMediaCover(
+        url: String,
+        headers: Map<String, String>,
+        destPath: String,
+    ): Boolean = false
+
     /** 从文件名分析书名与作者 (对应 `FileBook.analyzeNameAuthor`, 原 private 方法)。 */
     fun analyzeNameAuthor(fileName: String): Pair<String, String>
+
+    /**
+     * 列出本地目录一级子项 (目录书章节遍历用)。
+     *
+     * 与 [getBookInputStream] 等普通书文件入口分开: 目录书访问按目录引用走, 不放宽普通文件定位。
+     * 外部目录 (iOS security-scoped / 鸿蒙持久授权) 的具体授权由各端实现自己包在这一次列举里。
+     *
+     * @return null = 目录不可读 (不存在/授权失效/不是目录)
+     */
+    fun listDirChildren(dirRef: String): List<DirEntry>? = null
+
+    /** 目录显示名 (目录书书名)。默认按路径末段取, Android SAF 由实现覆写。 */
+    fun dirDisplayName(dirRef: String): String? =
+        dirRef.trimEnd('/').substringAfterLast('/').takeIf { it.isNotBlank() }
+
+    /** 打开目录书里的文件引用 (漫画页/媒体文件), 引用形态同 [DirEntry.ref]。 */
+    fun openLocalFileRef(ref: String): InputStream? = null
+
+    /**
+     * 同目录同名侧车文件 (如音频的 `.lrc`) 的引用。
+     *
+     * @param mediaRef 章节媒体文件引用 (形态同 [DirEntry.ref])
+     * @param suffix 侧车后缀 (不带点)
+     * @return 与 [mediaRef] 同形态的引用; 不存在返回 null
+     */
+    fun findSidecarRef(mediaRef: String, suffix: String): String? = null
 
     /**
      * 获取合法的文件后缀 (对应 `UrlUtil.getSuffix(name)`)。

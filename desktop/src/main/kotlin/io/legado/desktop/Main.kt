@@ -31,6 +31,7 @@ import androidx.compose.ui.window.rememberWindowState
 import com.sun.jna.Platform
 import io.legado.app.api.controller.ImageControllerProviders
 import io.legado.app.constant.AppLog
+import io.legado.app.utils.ignoreError
 import io.legado.app.constant.PreferKey
 import io.legado.app.help.config.LocalReadConfigProviders
 import io.legado.app.help.config.PreferenceProviders
@@ -85,6 +86,8 @@ import io.legado.app.ui.compose.platform.SharedEventBusProvider
 import io.legado.app.ui.compose.platform.syncGetString
 import io.legado.app.ui.compose.platform.rememberString
 import io.legado.app.ui.compose.theme.AppTheme
+import io.legado.app.ui.compose.toast.UiToastHost
+import io.legado.app.ui.compose.toast.UiToasts
 import io.legado.app.ui.reader.ReaderDictWord
 import io.legado.app.ui.reader.ReaderImageActionMenu
 import io.legado.app.ui.about.preferenceUpVersionStore
@@ -115,7 +118,6 @@ import io.legado.desktop.help.DesktopCrashHandler
 import io.legado.desktop.help.DesktopKeepAwake
 import io.legado.desktop.help.DesktopUrlProtocol
 import io.legado.desktop.help.SingleInstanceGuard
-import io.legado.desktop.help.archive.DesktopArchiveCodec
 import io.legado.desktop.help.book.DesktopBitmapProvider
 import io.legado.desktop.help.http.DesktopWebViewChallengeEngine
 import io.legado.desktop.help.http.registerDesktopBackstageWebView
@@ -136,13 +138,12 @@ import io.legado.desktop.model.webBook.DesktopImageControllerProvider
 import io.legado.desktop.tts.DesktopSystemTtsEngine
 import io.legado.desktop.ui.ChromeStripSpacer
 import io.legado.desktop.ui.DesktopDialogHost
+import io.legado.desktop.ui.DesktopLyricOverlayWindow
 import io.legado.desktop.ui.DesktopNativeChromeHost
 import io.legado.desktop.ui.DesktopPlatformCapabilities
 import io.legado.desktop.ui.DesktopPlatformServices
 import io.legado.desktop.ui.DesktopTitleBar
-import io.legado.desktop.ui.DesktopToastHost
 import io.legado.desktop.ui.DesktopMediaRuntimeHost
-import io.legado.desktop.ui.DesktopToasts
 import io.legado.desktop.ui.DesktopWindowChrome
 import io.legado.desktop.ui.DesktopWindowChromeNative
 import io.legado.desktop.ui.DesktopWindowHandle
@@ -160,6 +161,7 @@ import io.legado.desktop.ui.tray.DesktopMediaTray
 import io.legado.desktop.ui.tray.DesktopTaskbarMedia
 import io.legado.desktop.ui.tray.DesktopTrayTaskNotifications
 import io.legado.desktop.ui.tray.ReadAloudTrayBinding
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.getAndUpdate
@@ -232,11 +234,15 @@ fun main(args: Array<String>) {
     // MPV_ERROR_LOADING_FAILED), 拿不到 mpv 自己那行原因 (HTTP 状态 / Failed to recognize
     // file format / 解码器缺失)。sink 汇总 mpv 事件、JNI 层与 mediamp Kotlin 三处日志,
     // 只收 error 级 (mpv 的级数越小越严重), 免得把 verbose 灌进日志界面。
-    runCatching {
+    try {
         MPVHandle.setLogHandler { msg ->
             if (msg.isError) AppLog.put("mpv: $msg")
         }
-    }.onFailure { AppLog.put("mpv 日志接入失败: ${it.message}", it) }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Throwable) {
+        AppLog.put("mpv 日志接入失败: ${e.message}", e)
+    }
     // 重启场景: 先等旧进程退出 (旧进程退出时 shutdown hook 才释放单实例锁),
     // 避免新进程把启动参数转发给正在退出的旧进程后自杀 (表现为“应用直接消失”)
     val effectiveArgs = waitForOldProcessIfRestart(args)
@@ -254,8 +260,13 @@ fun main(args: Array<String>) {
     //   2) AWT 字体环境 —— 首次枚举系统字体只在主线程发生时会压在闪屏构造与首帧排版前面。
     DesktopCore.warmUpNativeDependencies()
     Thread({
-        runCatching { probeSystemNightMode() }
-            .onFailure { AppLog.put("系统深色模式预热失败 (不影响功能, 阶段0 会再读一次)", it) }
+        try {
+            probeSystemNightMode()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            AppLog.put("系统深色模式预热失败 (不影响功能, 阶段0 会再读一次)", e)
+        }
     }, "jna-warm").apply {
         isDaemon = true
         start()
@@ -266,7 +277,7 @@ fun main(args: Array<String>) {
     // SingleInstanceGuard.awaitPrimaryDecision() 之后 (那里才是"本进程就是首实例"的确切点)。
     // macOS: legado:// 经 Apple Event (OpenURIHandler) 送达而非 argv, 注册 handler 承接;
     // Windows/Linux 的 Desktop.Action.APP_OPEN_URI isSupported=false, 静默跳过
-    runCatching {
+    ignoreError {
         if (Desktop.isDesktopSupported() &&
             Desktop.getDesktop().isSupported(Desktop.Action.APP_OPEN_URI)
         ) {
@@ -277,7 +288,7 @@ fun main(args: Array<String>) {
     }
     // macOS: 关联文件同样经 Apple Event (OpenFilesHandler) 送达; Windows/Linux 走 argv,
     // APP_OPEN_FILE isSupported=false 静默跳过
-    runCatching {
+    ignoreError {
         if (Desktop.isDesktopSupported() &&
             Desktop.getDesktop().isSupported(Desktop.Action.APP_OPEN_FILE)
         ) {
@@ -383,7 +394,7 @@ internal fun offerDroppedFiles(files: List<String>) {
     val rejected = if (accepted.size == files.size) return else files - accepted.toSet()
     val name = rejected.first().trimEnd('/', '\\')
         .substringAfterLast('/').substringAfterLast('\\')
-    DesktopToasts.show(
+    UiToasts.show(
         if (rejected.size == 1) "不支持的文件: $name" else "不支持的文件 (${rejected.size} 项)",
         true
     )
@@ -468,8 +479,13 @@ private fun runDesktopApp() = application {
         // getString 路径里没有 withContext(Main), 不会构成"后台持 lazy 锁等 EDT + EDT 等锁"。
         // 起在 applyDesktopLanguagePref (阶段0 已跑完) 之后: 预热与最终语言一致, 不会白跑一份错 locale。
         Thread({
-            runCatching { syncGetString("app_name") }
-                .onFailure { AppLog.put("预热 app_name 失败", it) }
+            try {
+                syncGetString("app_name")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                AppLog.put("预热 app_name 失败", e)
+            }
         }, "string-res-warm").apply {
             isDaemon = true
             start()
@@ -486,11 +502,11 @@ private fun runDesktopApp() = application {
     // 闪屏是无任务栏按钮的 JWindow, 不受此约束。
     DesktopAppUserModelId.ensureProcessAppId()
     // Toaster 链路 (登录对话框"没有请求头！"等) 统一收口到主窗口 UI toast
-    // (DesktopToasts → DesktopToastHost), 不再只依赖托盘气泡 (Windows 通知设置
+    // (UiToasts → UiToastHost), 不再只依赖托盘气泡 (Windows 通知设置
     // 会静默拦截 TrayIcon.displayMessage, 曾表现为 toast 无反应)
     // (Toaster/NotificationProgress provider 本体注册在上方 DesktopCore.registerCoreProviders)
     DesktopTrayNotifier.uiSender = { msg, isLong ->
-        DesktopToasts.show(msg, isLong)
+        UiToasts.show(msg, isLong)
         true
     }
     // 弹窗预览入口 (共享预览页在 :ui, 进入前要切数据根并重启, 故由本端注入)
@@ -520,21 +536,33 @@ private fun runDesktopApp() = application {
                 // 结束应用必定走到: 重入闸门已置位, 这里任一步抛错都会让进程再也退不掉
                 // (之后关闭按钮与托盘"退出"全成空操作, 只能靠任务管理器杀), 故用 finally 兜底
                 try {
-                    runCatching { DesktopReadAloudHost.stop() }
+                    ignoreError { DesktopReadAloudHost.stop() }
                     // 只在会话真在跑时才停: 未注册实现时 get() 会直接报错, 不能靠异常当分支
                     if (AudioPlayCommanders.getOrNull()?.isServiceRunning == true) {
                         AudioPlayShared.stop()
-                        // 会话结束只把引擎位置写回内存, 落库仍是异步的: 不等写完就结束进程会丢当前收听位置
-                        AudioPlayShared.saveReadAwait()
                     }
-                    runCatching { ActiveReadBookRegistry.current?.saveReadAwait() }
+                    // 托盘先停止、随后退出时，也要等同一笔最终保存。
+                    AudioPlayShared.saveReadAwait()
+                    try {
+                        ActiveReadBookRegistry.current?.saveReadAwait()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        AppLog.put("退出前保存阅读进度失败", e)
+                    }
                     // 缓存下载 / 书源校验 / 导出先停再退: 进程在导出写到一半时结束会留下半截文件
-                    runCatching { DesktopPlatformCapabilities.stopBackgroundTasksAwait() }
+                    ignoreError { DesktopPlatformCapabilities.stopBackgroundTasksAwait() }
                     // 屏幕常亮由常驻子进程压住系统息屏 (macOS caffeinate / Linux systemd-inhibit):
                     // 进程退出不会带走它, 必须在这里显式撤下
-                    runCatching { DesktopKeepAwake.setWindowVisible(false) }
+                    ignoreError { DesktopKeepAwake.setWindowVisible(false) }
                     // 备份要等它落完盘: 发起即返回会被退出截断成半成品
-                    runCatching { BackupShared.autoBackAwait() }
+                    try {
+                        BackupShared.autoBackAwait()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        AppLog.put("退出前自动备份失败", e)
+                    }
                 } finally {
                     // 结束应用改到 EDT: 原先这个动作可能在托盘菜单的协程线程上跑
                     SwingUtilities.invokeLater { exitApplication() }
@@ -582,7 +610,7 @@ private fun runDesktopApp() = application {
             val playing = !DesktopReadAloudHost.isPause ||
                 AudioPlayCommanders.getOrNull()?.isServiceRunning == true
             if (playing && DesktopMediaTray.traySupported() && hideToTray()) {
-                Unit
+                // 已收起到托盘, 不退出
             } else if (playing) {
                 exitProgram()
             } else {
@@ -682,6 +710,9 @@ private fun runDesktopApp() = application {
             WindowExceptionHandler { DesktopCrashHandler.handleCrash(it, "Compose 未捕获异常") }
         }
     ) {
+    // 桌面歌词浮窗: 同级独立窗口 (不进主窗口内容, 不继承窗口控制条); 只在 GUI 根建窗,
+    // --server 模式不经过本组合, 不会触发 AWT
+    DesktopLyricOverlayWindow()
     Window(
         onCloseRequest = closeWindow,
         visible = windowVisible,
@@ -1023,8 +1054,8 @@ private fun runDesktopApp() = application {
                         // 拖放反馈遮罩: 文件被拖进窗口期间盖在页面之上的一层 (落下/拖出即撤销);
                         // 放 Toast 宿主之前 = 高亮不会压住 Toast 文案 (如"不支持的文件")
                         FileDropHintOverlay(fileDropHint)
-                        // 桌面端 Toast 宿主: 顶层 Overlay 渲染 (居底 48dp, 独立层不被页面覆盖, 天然穿透点击)
-                        DesktopToastHost()
+                        // 窗口内 Toast 宿主: 顶层 Overlay 渲染 (居底 48dp, 独立层不被页面覆盖, 天然穿透点击)
+                        UiToastHost()
                         // 媒体播放组件按需下载弹框宿主 (视频页与桌面音频共用一套 mpv natives, 两处都由
                         // DesktopMediaRuntime 推同一个状态; 挂最后 = Z 序高于 Toast, 进度不会被气泡遮住)
                         DesktopMediaRuntimeHost()
@@ -1133,10 +1164,9 @@ internal suspend fun registerDesktopSecondaryProviders(openUrlProvider: OpenUrlP
         registerDesktopBackstageWebView()
         // 原 5. CbzFile 位图 provider (skia; ZipFileWrapperFactory 已在核心子集注册)
         BitmapProviders.register(DesktopBitmapProvider)
-        // 原 6. EpubFile 相关 (压缩/PDF 渲染后端注入: DesktopArchiveCodec + DesktopPdfRenderPort 均留 :desktop,
-        //    PDF 编排骨架走共享 PdfFileShared)
+        // EPUB/ZIP 使用共享读取实现，PDF 渲染后端由桌面端注入。
         PdfRenderProviders.register(DesktopPdfRenderPort)
-        registerDesktopFileBookAccessor(DesktopArchiveCodec, PdfFileShared)
+        registerDesktopFileBookAccessor(PdfFileShared)
         // 原 11. Web 服务封面/插图 provider (字节流实现见 DesktopImageControllerProvider);
         //    未注册时 BookController.getCover/getImg 抛 IllegalStateException
         ImageControllerProviders.register(DesktopImageControllerProvider())
@@ -1152,7 +1182,7 @@ internal suspend fun registerDesktopSecondaryProviders(openUrlProvider: OpenUrlP
         // 原 13a. 系统媒体控制 (SMTC 卡片写入端 + 朗读宿主, 判定见 shared SystemMediaControl)
         registerDesktopSystemMediaControl()
         // 注: TTS 引擎 + HttpTTS 播放器工厂已提前到阶段1同步注册 (无依赖, 消除开窗即朗读的竞态)
-        // 压缩文件解压 provider (原 10b 后半, DesktopArchiveCodec 依赖 junrar/commons-compress)
+        // ZIP 解压 provider
         registerDesktopArchiveProvider()
         // 系统 TTS 引擎后台预热 (推迟至阶段3窗口显示后, 避免首屏前唤醒 COM/子进程)
         (TtsEngineProvider.get() as? DesktopSystemTtsEngine)?.warmUpAsync()

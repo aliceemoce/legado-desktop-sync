@@ -11,7 +11,7 @@
 # - 配置变更后重新 generate 即可, 无需手动 Xcode 操作
 #
 # 工程配置:
-# - iOS 14.0+ (SwiftUI App 生命周期 @main 要求)
+# - iOS 15.0+ (SwiftUI App 生命周期 @main 要求; Xcode 27 最低支持 15.0)
 # - Swift 5.9
 # - 依赖 shared framework (Kotlin Multiplatform 产出)
 
@@ -19,7 +19,7 @@ name: iosApp
 options:
   bundleIdPrefix: shutiao.reader
   deploymentTarget:
-    iOS: "14.0"
+    iOS: "15.0"
   developmentLanguage: zh-Hans
   # iOS 显示名的本地化在 InfoPlist.strings 里 (CFBundleDisplayName), 不在 Info.plist:
   # 每个 <lang>.lproj/InfoPlist.strings 一份, 系统按当前语言挑。本工程已备
@@ -39,7 +39,7 @@ targets:
   iosApp:
     type: application
     platform: iOS
-    deploymentTarget: "14.0"
+    deploymentTarget: "15.0"
     sources:
       - path: .
         excludes:
@@ -52,6 +52,10 @@ targets:
           # entitlements 只由 CODE_SIGN_ENTITLEMENTS 引用, 不进构建产物
           # (扩展那份在 ShareExtension/ 内, 随上面那条已整个目录排除)
           - "iosApp.entitlements"
+          # 画中画占位视频单独声明为 resources, 避免被源的资源类型推断漏掉
+          - "pip_lyric.mp4"
+      - path: pip_lyric.mp4
+        buildPhase: resources
     info:
       path: Info.plist
       properties:
@@ -145,19 +149,21 @@ targets:
         # 文档类型投递入口 (对照 Android AssociationActivity 的 VIEW intent-filter):
         # 让 legado 出现在"用其他应用打开 / 分享到"候选里, 打开后由 iOSApp.swift onOpenURL →
         # shared handleIosLaunchRequest → LaunchRequest.ImportFile → FileAssociationDispatch
-        # 按扩展名分流 (书籍/压缩包/JSON 导入; 可播视频改推播放页直投态)。
+        # 按扩展名分流 (音频/视频直投; 书籍/压缩包/JSON 导入)。
         #
         # 条目 1 视频: 只声明可确证的公开 UTI —— public.movie 总类 + 四个具体电影类;
         # mkv/webm/flv/m3u8 在 iOS 公开 UTI 表里查不到可确证的标识符 (本机无 macOS 可核,
         # 且 UTI 注册表在系统 LaunchServices 里, 不随 Kotlin platform klib 提供),
         # 按"不凭空造 UTI"的约定改用 CFBundleTypeExtensions 兜底。
-        # 条目 2 文档: 与条目 1 同理 —— txt/json/pdf/zip/epub 的公开 UTI 已逐条核实
+        # 条目 2 音频: mp3/m4a/aac/flac/wav 的具体公开 UTI 未在本机 SDK 核实, 全部走扩展名;
+        # 不申报 public.audio 总类 (会把 ogg/opus 等未支持音频也收进来)。
+        # 条目 3 文档: 与条目 1 同理 —— txt/json/pdf/zip/epub 的公开 UTI 已逐条核实
         # (public.plain-text / public.json / com.adobe.pdf / public.zip-archive /
         # org.idpf.epub-container, 见 Apple System-Declared Uniform Type Identifiers 与
         # UTType 文档的 "The identifier for this type is ..."; epub 的 UTI 与同仓
         # ui/src/iosMain IosPlatformServices.toUtis 已用的 org.idpf.epub-container 同值),
         # cbz 查不到可确证的公开标识符, 一并走扩展名。
-        # 扩展名集合与 commonMain AppPattern.videoFileRegex 及 Android 端
+        # 扩展名集合与 commonMain AppPattern.videoFileRegex / audioFileRegex 及 Android 端
         # AssociationActivity 的 pathPattern 清单逐一对齐, 少一个就是"系统交给我们、
         # 自己不认"。
         # ⚠️ 本段与 Info.plist 双写 (xcodegen generate 会用本段重写 Info.plist)
@@ -183,6 +189,15 @@ targets:
               - avi
               - ts
               - m3u8
+          - CFBundleTypeName: Audio File
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            CFBundleTypeExtensions:
+              - mp3
+              - m4a
+              - aac
+              - flac
+              - wav
           - CFBundleTypeName: Text Document
             CFBundleTypeRole: Viewer
             LSHandlerRank: Alternate
@@ -211,8 +226,6 @@ targets:
               - public.zip-archive
             CFBundleTypeExtensions:
               - zip
-              - rar
-              - 7z
         # 主屏快捷项 (长按图标), 对照 app 端动态快捷方式 ShortCuts.buildShortCuts 的三项
         # (bookshelf / lastRead / readAloud)。
         # 标题只是缺本地化资源时的兜底: 真值在各 <lang>.lproj/InfoPlist.strings
@@ -372,7 +385,7 @@ targets:
   ShareExtension:
     type: app-extension
     platform: iOS
-    deploymentTarget: "14.0"
+    deploymentTarget: "15.0"
     sources:
       - path: ShareExtension
         excludes:
@@ -408,13 +421,11 @@ targets:
             #   item 数, 不是附件数); 文本不设上限。
             # 支持清单 (与 ShareViewController.swift 的 nonTextFileTypeIdentifiers 逐字一致,
             # 改一处两处同改): epub (org.idpf.epub-container)、json (public.json)、
-            # pdf (com.adobe.pdf)、zip (public.zip-archive)、tar (public.tar-archive)、
-            # gz (org.gnu.gnu-zip-archive)、tgz (org.gnu.gnu-zip-tar-archive)、mp4
-            # (public.mpeg-4)、mov (com.apple.quicktime-movie) —— iOS 端既有导入/压缩包/播放链
-            # 实际接的格式。
+            # pdf (com.adobe.pdf)、zip (public.zip-archive)、mp4 (public.mpeg-4)、
+            # mov (com.apple.quicktime-movie) —— iOS 端导入、ZIP 解压与播放链支持的格式。
             # ⚠️ 本段与 ShareExtension/Info.plist 双写 (xcodegen generate 用本段重写该文件)。
             NSExtensionActivationRule: >-
-              SUBQUERY ( extensionItems, $extensionItem, SUBQUERY ( $extensionItem.attachments, $attachment, (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.plain-text") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.url" AND NOT (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.file-url")) OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.file-url" AND ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.plain-text") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "org.idpf.epub-container") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.json") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.zip-archive") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.tar-archive") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "org.gnu.gnu-zip-archive") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "org.gnu.gnu-zip-tar-archive") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.mpeg-4") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "com.apple.quicktime-movie") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "com.adobe.pdf") ).@count == $extensionItem.attachments.@count ).@count == extensionItems.@count AND SUBQUERY (extensionItems, $extensionItem, $extensionItem.attachments.@count > 0).@count > 0 AND SUBQUERY ( extensionItems, $extensionItem, SUBQUERY ( $extensionItem.attachments, $attachment, (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.file-url" AND ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.plain-text") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "org.idpf.epub-container") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.json") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.zip-archive") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.tar-archive") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "org.gnu.gnu-zip-archive") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "org.gnu.gnu-zip-tar-archive") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.mpeg-4") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "com.apple.quicktime-movie") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "com.adobe.pdf") ).@count > 0 ).@count <= 1 AND SUBQUERY ( extensionItems, $extensionItem, SUBQUERY ( $extensionItem.attachments, $attachment, (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.file-url" AND ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.plain-text") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "org.idpf.epub-container") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.json") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.zip-archive") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.tar-archive") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "org.gnu.gnu-zip-archive") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "org.gnu.gnu-zip-tar-archive") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.mpeg-4") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "com.apple.quicktime-movie") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "com.adobe.pdf") ).@count > 1 ).@count == 0 AND SUBQUERY ( extensionItems, $extensionItem, SUBQUERY ( $extensionItem.attachments, $attachment, ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.url" AND NOT (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.file-url") ).@count > 0 ).@count <= 1 AND SUBQUERY ( extensionItems, $extensionItem, SUBQUERY ( $extensionItem.attachments, $attachment, ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.url" AND NOT (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.file-url") ).@count > 1 ).@count == 0
+              SUBQUERY ( extensionItems, $extensionItem, SUBQUERY ( $extensionItem.attachments, $attachment, (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.plain-text") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.url" AND NOT (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.file-url")) OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.file-url" AND ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.plain-text") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "org.idpf.epub-container") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.json") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.zip-archive") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.mpeg-4") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "com.apple.quicktime-movie") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "com.adobe.pdf") ).@count == $extensionItem.attachments.@count ).@count == extensionItems.@count AND SUBQUERY (extensionItems, $extensionItem, $extensionItem.attachments.@count > 0).@count > 0 AND SUBQUERY ( extensionItems, $extensionItem, SUBQUERY ( $extensionItem.attachments, $attachment, (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.file-url" AND ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.plain-text") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "org.idpf.epub-container") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.json") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.zip-archive") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.mpeg-4") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "com.apple.quicktime-movie") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "com.adobe.pdf") ).@count > 0 ).@count <= 1 AND SUBQUERY ( extensionItems, $extensionItem, SUBQUERY ( $extensionItem.attachments, $attachment, (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.file-url" AND ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.plain-text") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "org.idpf.epub-container") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.json") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.zip-archive") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.mpeg-4") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "com.apple.quicktime-movie") OR (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "com.adobe.pdf") ).@count > 1 ).@count == 0 AND SUBQUERY ( extensionItems, $extensionItem, SUBQUERY ( $extensionItem.attachments, $attachment, ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.url" AND NOT (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.file-url") ).@count > 0 ).@count <= 1 AND SUBQUERY ( extensionItems, $extensionItem, SUBQUERY ( $extensionItem.attachments, $attachment, ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.url" AND NOT (ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.file-url") ).@count > 1 ).@count == 0
     settings:
       base:
         PRODUCT_NAME: ShareExtension

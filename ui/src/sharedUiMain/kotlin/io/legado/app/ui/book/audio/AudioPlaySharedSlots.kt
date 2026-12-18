@@ -46,6 +46,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import io.legado.app.constant.Status
 import io.legado.app.help.config.AppConfigProviders
 import io.legado.app.help.image.BookImageLoader
 import io.legado.app.help.image.BookImageLoaders
@@ -134,7 +135,8 @@ fun SharedAudioPlayScreenContent(
         speed = state.speed,
         progress = progress,
         isPlaying = state.isPlaying,
-        loading = state.loading,
+        canPause = state.playStatus == Status.PLAY || state.playStatus == Status.LOADING,
+        loading = state.loading || state.playStatus == Status.LOADING,
         playMode = state.playMode,
         prevEnabled = state.prevEnabled,
         nextEnabled = state.nextEnabled,
@@ -150,6 +152,7 @@ fun SharedAudioPlayScreenContent(
         onNext = { onEvent(AudioPlayUiEvent.Next) },
         onChangePlayMode = { onEvent(AudioPlayUiEvent.ChangePlayMode) },
         onOpenToc = onOpenToc,
+        showToc = !state.isDirect,
         onSeek = { onEvent(AudioPlayUiEvent.Seek(it)) },
         onSetTimer = { onEvent(AudioPlayUiEvent.SetTimer(it)) },
         onSetSpeed = { onEvent(AudioPlayUiEvent.SetSpeed(it)) },

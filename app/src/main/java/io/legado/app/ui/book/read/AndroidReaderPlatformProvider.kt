@@ -33,7 +33,6 @@ import io.legado.app.help.book.isNotShelf
 import io.legado.app.help.config.AppConfig
 import io.legado.app.help.config.ReadBookConfig
 import io.legado.app.help.config.ReadBookConfigProviders
-import io.legado.app.help.config.ThemeConfig
 import io.legado.app.help.i18n.androidAppString
 import io.legado.app.help.storage.Backup
 import io.legado.app.lib.theme.bottomBackground
@@ -52,6 +51,7 @@ import io.legado.app.ui.reader.ReaderTextActions
 import io.legado.app.ui.reader.ReaderTextSelectionRequest
 import io.legado.app.ui.root.AppNavigator
 import io.legado.app.ui.root.AppRoute
+import io.legado.app.utils.ignoreError
 import io.legado.app.utils.openUrl
 import io.legado.app.utils.toastOnUi
 import kotlinx.coroutines.Dispatchers.IO
@@ -189,7 +189,7 @@ class AndroidReaderPlatformProvider(
     override fun onEnter(screenModel: ReaderScreenModel) {
         // 幂等: 重复进入时先注销旧注册 (上一轮异常路径可能未走 onExit),
         // 否则旧 receiver 永不注销, ACTION_TIME_TICK/ACTION_BATTERY_CHANGED 按泄漏份数重复触发
-        batteryReceiver?.let { runCatching { activity.unregisterReceiver(it) } }
+        batteryReceiver?.let { ignoreError { activity.unregisterReceiver(it) } }
         batteryReceiver = null
         lifecycleObserver?.let { activity.lifecycle.removeObserver(it) }
         lifecycleObserver = null
@@ -276,8 +276,8 @@ class AndroidReaderPlatformProvider(
         }
         readerAutoPageActive = false
         activity.exitReaderWindow()
-        // 与 onEnter 的幂等注销一致包 runCatching: receiver 已被别的路径注销时 unregister 会抛异常
-        batteryReceiver?.let { runCatching { activity.unregisterReceiver(it) } }
+        // 与 onEnter 的幂等注销一致包 ignoreError: receiver 已被别的路径注销时 unregister 会抛异常
+        batteryReceiver?.let { ignoreError { activity.unregisterReceiver(it) } }
         batteryReceiver = null
         lifecycleObserver?.let { activity.lifecycle.removeObserver(it) }
         lifecycleObserver = null
@@ -333,11 +333,11 @@ private class AndroidReadAloudControls(
     override fun stop() = ReadAloud.stop(activity)
 
     override fun prevChapter() {
-        screenModel.viewModel.moveToPrevChapter()
+        screenModel.viewModel.moveToPrevChapter(toLast = false, resetOffset = true)
     }
 
     override fun nextChapter() {
-        screenModel.viewModel.moveToNextChapter()
+        screenModel.viewModel.moveToNextChapter(resetOffset = true)
     }
 
     override fun prevParagraph() = ReadAloud.prevParagraph(activity)
@@ -417,7 +417,6 @@ private class AndroidReaderMenuState(
     override val immersive: Boolean get() = menuTheme.immersive
     override val bgColor: Int get() = menuTheme.bgColor
     override val textColor: Int get() = menuTheme.textColor
-    override var hasBgImage by mutableStateOf(false)
 
     override var titleBarAdditionVisible by mutableStateOf(AppConfig.showReadTitleBarAddition)
 
@@ -436,13 +435,13 @@ private class AndroidReaderMenuState(
 
     /**
      * 起/重起页面变化订阅 → aloudPageChanged (对照原版 ReadBook.CallBack.pageChanged;
-     * 经 ReadBookEvents.seekBarChange 桥接: onPageChanged/onChapterChanged 均触发)。
+     * 经 ReadBookEvents.pageChanged 桥接: onPageChanged/onChapterChanged/onBookContentChanged 触发)。
      * 幂等: 先取消旧 job; 仍挂 lifecycleScope 作 Activity 销毁兜底。
      */
     fun startPageChangedWatch() {
         pageChangedJob?.cancel()
         pageChangedJob = activity.lifecycleScope.launch {
-            ReadBookEvents.seekBarChange.collect { aloudPageChanged = true }
+            ReadBookEvents.pageChanged.collect { aloudPageChanged = true }
         }
     }
 
@@ -461,7 +460,6 @@ private class AndroidReaderMenuState(
     /** 常规菜单展开 (对照原版 readMenu.runMenuIn) */
     private fun showNormalMenu() {
         animate = !AppConfig.isEInkMode
-        upColorConfig()
         refresh()
         visibleState.targetState = true
         // 菜单显示时状态栏/导航栏恢复显示 (对照原版 runMenuIn → upSystemUiVisibility)
@@ -472,14 +470,6 @@ private class AndroidReaderMenuState(
         visibleState.targetState = false
         // 菜单收起后按 hideStatusBar/hideNavigationBar 配置恢复
         activity.upReaderSystemBars(menuVisible = false)
-    }
-
-    // 窗口背景图判定 (色彩已改 [menuTheme] 实时 getter, 不再需要 show 时快照;
-    // 方法名保留 upColorConfig 以对应原版 ReadMenu.upColorConfig 的调用位置)
-    private fun upColorConfig() {
-        // 窗口背景图 (原 ThemeConfig.curBgImagePath 非空) 时顶栏透明, 让窗口背景图透出
-        // (T6: 判定收敛 shared hasBgImageByPath, 与 LocalThemeStoreProvider.current.bgImagePath 同一数据源)
-        hasBgImage = hasBgImageByPath(ThemeConfig.curBgImagePath)
     }
 
     // 章节链接点击: 浏览器或内置 WebView (对照 app 端 ReadMenu.onChapterViewClick)
@@ -616,21 +606,6 @@ private class AndroidReaderMenuState(
     override fun upMenuView() {
         super.upMenuView()
         titleBarAdditionVisible = AppConfig.showReadTitleBarAddition
-    }
-
-    // 进度条刷新 (对照原版 seekBarChange → readMenu.upSeekBar)
-    override fun upSeekBar() {
-        seekMax = if (AppConfig.progressBarBehavior == "page") {
-            (screenModel.viewModel.curTextChapter.value?.pageSize?.minus(1) ?: -1)
-                .coerceAtLeast(0)
-        } else {
-            (screenModel.viewModel.simulatedChapterSize - 1).coerceAtLeast(0)
-        }
-        seekValue = if (AppConfig.progressBarBehavior == "page") {
-            screenModel.viewModel.durPageIndex.value
-        } else {
-            screenModel.viewModel.durChapterIndex.value
-        }
     }
 
     // 翻页动画选择器已删除: 原版该选择器回调忽略索引 (selector { _, _ -> success() }),

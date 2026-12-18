@@ -34,6 +34,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.isEmpty
 import androidx.webkit.ProcessGlobalConfig
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
@@ -53,6 +54,7 @@ import io.legado.app.ui.root.PlatformServiceProviders
 import io.legado.app.ui.root.imageSaveFileName
 import io.legado.app.utils.EscapeUtils
 import io.legado.app.utils.NetworkUtils
+import io.legado.app.utils.ignoreError
 import io.legado.app.utils.splitNotBlank
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -151,11 +153,13 @@ fun AndroidWebView(
             web.settings.loadWithOverviewMode = true
         }
         web.settings.userAgentString = config.headerMap.getUserAgent()
-        // tag 持加载键: url 模式用 url; html 模式带 url + html 哈希, 避免 HTML 更新时因固定 key 跳过重载
+        // tag 持加载键: 加载身份 (loadId) 驱动实际 load —— 每次明确加载动作一个新身份,
+        // 相同 HTML 结果也驱动一次明确加载; 无身份的既有调用方 (浏览器/登录) 恒为 0,
+        // 仍按 url / url+html哈希 判等, 普通重组/无关刷新不重复加载
         val loadKey = if (config.html.isNullOrEmpty()) {
-            config.url
+            "${config.loadId}:${config.url}"
         } else {
-            "html:${config.url}:${config.html.hashCode()}"
+            "${config.loadId}:html:${config.url}:${config.html.hashCode()}"
         }
         if (web.tag != loadKey) {
             web.tag = loadKey
@@ -178,7 +182,7 @@ fun AndroidWebView(
             factory = { ctx -> FrameLayout(ctx) },
             update = { container ->
                 val web = webViewInstance
-                if (web != null && container.childCount == 0) {
+                if (web != null && container.isEmpty()) {
                     (web.parent as? ViewGroup)?.removeView(web)
                     container.addView(
                         web,
@@ -199,7 +203,7 @@ fun AndroidWebView(
                 modifier = Modifier.fillMaxSize(),
                 factory = { ctx -> FrameLayout(ctx) },
                 update = { container ->
-                    if (container.childCount == 0 || container.getChildAt(0) !== view) {
+                    if (container.isEmpty() || container.getChildAt(0) !== view) {
                         container.removeAllViews()
                         (view.parent as? ViewGroup)?.removeView(view)
                         container.addView(view)
@@ -504,11 +508,12 @@ class VisibleWebView(
  * 进程级配置, 必须在任何 WebView API 之前 (含 `WebSettings.getDefaultUserAgent`) 调用、
  * 全进程只生效一次; 内核不支持或已加载时静默跳过。
  */
-@SuppressLint("UnsafeOptInUsageError")
+@SuppressLint("UnsafeOptInUsageError", "WrongConstant", "RequiresFeature")
 @Suppress("DEPRECATION")
 @androidx.annotation.OptIn(markerClass = [WebViewCompat.ExperimentalAsyncStartUp::class])
 fun configureWebViewStartUpMode(context: Context) {
     val config = ProcessGlobalConfig()
+    // WebKit 1.16 的 RequiresFeature 元数据指向不存在的公开检查方法，改用公开启动特性检查 API。
     when {
         WebViewFeature.isStartupFeatureSupported(
             context,
@@ -518,6 +523,7 @@ fun configureWebViewStartUpMode(context: Context) {
             ProcessGlobalConfig.UI_THREAD_STARTUP_MODE_ASYNC,
         )
 
+        // WebKit 1.16 保留了该废弃特性的运行时支持，但启动特性注解已移除此旧名称。
         WebViewFeature.isStartupFeatureSupported(
             context,
             WebViewFeature.STARTUP_FEATURE_SET_UI_THREAD_STARTUP_MODE,
@@ -529,5 +535,5 @@ fun configureWebViewStartUpMode(context: Context) {
         else -> return
     }
     // apply 全进程一次, WebView 已加载或重复调用抛 IllegalStateException
-    runCatching { ProcessGlobalConfig.apply(config) }
+    ignoreError { ProcessGlobalConfig.apply(config) }
 }

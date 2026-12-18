@@ -25,8 +25,8 @@ import type { webReadConfig } from '@/web'
 
 const store = useBookStore()
 const readWidth = computed(() => store.config.readWidth)
-const _fontSize = computed(() => store.config.fontSize)
 const bookUrl = computed(() => store.readingBook.bookUrl)
+const bookOrigin = computed(() => store.readingBook.origin || '')
 
 const props = defineProps<{
   chapterIndex: number
@@ -43,13 +43,14 @@ const imgPattern = /<img[^>]*src=['"]([^'"]*(?:['"][^>]+\})?)['"][^>]*>/g
 const replaceImage = (content: string) => {
   return content.replace(imgPattern, (match, src) => {
     if (src.startsWith('/image?') || src.startsWith('image?')) {
-      const absSrc = API.getProxyImageUrl(bookUrl.value, src)
+      const absSrc = API.getProxyImageUrl(bookUrl.value, src, bookOrigin.value)
       return match.replace(src, absSrc)
     }
     if (props.hasImageDecode || isLegadoUrl(src)) {
       const proxySrc = API.getProxyImageUrl(
         bookUrl.value,
         src,
+        bookOrigin.value,
       )
       return match.replace(src, proxySrc)
     }
@@ -63,12 +64,13 @@ const getImageSrc = (content: string) => {
   if (!match) return ''
   const src = match[1] //reg tested in template
   if (src.startsWith('/image?') || src.startsWith('image?')) {
-    return API.getProxyImageUrl(bookUrl.value, src)
+    return API.getProxyImageUrl(bookUrl.value, src, bookOrigin.value)
   }
   if (props.hasImageDecode || isLegadoUrl(src))
     return API.getProxyImageUrl(
       bookUrl.value,
       src,
+      bookOrigin.value,
     )
   return src
 }
@@ -84,6 +86,7 @@ const proxyImage = (event: Event) => {
     (event.target as HTMLImageElement).src = API.getProxyImageUrl(
       bookUrl.value,
       src,
+      bookOrigin.value,
       readWidth.value,
     )
   }
@@ -99,6 +102,7 @@ const handleImgLoadError = (event: Event) => {
       API.getProxyImageUrl(
         bookUrl.value,
         (event.target as HTMLImageElement)?.getAttribute("src") ?? "",
+        bookOrigin.value,
         readWidth.value,
       )
     )

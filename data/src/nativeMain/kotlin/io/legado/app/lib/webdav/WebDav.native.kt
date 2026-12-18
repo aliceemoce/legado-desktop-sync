@@ -16,9 +16,12 @@ import io.legado.app.utils.findNS
 import io.legado.app.utils.findNSPrefix
 import io.legado.app.utils.toInputStream
 import io.ktor.client.HttpClient
+import io.ktor.client.plugins.api.SendingRequest
+import io.ktor.client.plugins.api.createClientPlugin
 import io.ktor.client.request.delete
 import io.ktor.client.request.get
 import io.ktor.client.request.header
+import io.ktor.client.request.prepareGet
 import io.ktor.client.request.put
 import io.ktor.client.request.request
 import io.ktor.client.request.setBody
@@ -27,12 +30,13 @@ import io.ktor.client.statement.bodyAsBytes
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.http.contentType
 import io.ktor.http.isSuccess
 import io.ktor.http.withCharset
-import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.charsets.Charsets
+import io.ktor.utils.io.readAvailable
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -40,6 +44,8 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.EmptyCoroutineContext
 import io.legado.app.utils.File
+import okio.Buffer
+import okio.BufferedSource
 
 /**
  * WebDav 客户端 nativeMain actual 实现。
@@ -76,7 +82,8 @@ import io.legado.app.utils.File
 @Suppress("unused", "MemberVisibilityCanBePrivate")
 actual open class WebDav actual constructor(
     actual val path: String,
-    actual val authorization: Authorization
+    actual val authorization: Authorization,
+    private val authProvider: WebDavAuthProvider?
 ) {
 
     actual companion object {
@@ -84,7 +91,8 @@ actual open class WebDav actual constructor(
         actual fun fromPath(path: String): WebDav {
             val id = AnalyzeUrlCore(path).serverID ?: throw WebDavException("没有serverID")
             val authorization = Authorization(id)
-            return WebDav(path, authorization)
+            // 自定义服务器的凭据也可能被改: 实际发送一律按本次查到的同一条 Server 记录覆盖
+            return WebDav(path, authorization, serverAuthProvider(id))
         }
 
         // 指定返回哪些属性 (与 jvmAndAndroidMain 完全一致)
@@ -108,6 +116,9 @@ actual open class WebDav actual constructor(
                   <resourcetype />
                </prop>
             </propfind>"""
+
+        /** 区间读取的分块大小 (64KB): 复用一块缓冲区, 内存占用与文件体积无关 */
+        private const val RANGE_READ_BUFFER_SIZE = 64 * 1024
     }
 
     // 简单 replace 协议, 不做 OkHttp toHttpUrl() 级别的 URL 规范化
@@ -123,7 +134,26 @@ actual open class WebDav actual constructor(
     // HttpClient 复用: 构造时创建一次, 不依赖 Ktor Auth 插件 (避免 realm 过滤等差异)
     // 每个 request 手动加 `authorization.name: authorization.data` header, 与 jvmAndAndroidMain Interceptor 行为对齐
     private val webDavClient: HttpClient by lazy {
-        HttpClient()
+        val provider = authProvider
+        if (provider == null) {
+            HttpClient()
+        } else {
+            HttpClient {
+                install(createClientPlugin("WebDavDynamicAuth") {
+                    // SendingRequest 在每次真实发送前触发 (含重定向各跳; 普通 onRequest 只首跳),
+                    // 这里先删掉继承的旧认证头, 再按本次实际 URL 取当前凭据并写唯一新头;
+                    // 取不到 (不在当前配置范围) 则抛错, 请求不发出、不回退旧认证。
+                    on(SendingRequest) { request, _ ->
+                        request.headers.remove(authorization.name)
+                        val current = provider.authorizationFor(request.url.toString())
+                            ?: throw WebDavException(
+                                "WebDav 请求不在当前配置范围内: ${request.url}"
+                            )
+                        request.headers.append(current.name, current.data)
+                    }
+                })
+            }
+        }
     }
 
     /**
@@ -143,9 +173,9 @@ actual open class WebDav actual constructor(
     @Throws(WebDavException::class, CancellationException::class)
     actual suspend fun listFiles(): List<WebDavFile> {
         propFindResponse()?.let { body ->
-            val normalizedPath = path.removeSuffix("/")
+            val normalizedPath = httpUrl?.removeSuffix("/")
             return parseBody(body).filter {
-                it.path.removeSuffix("/") != normalizedPath
+                it.httpUrl?.removeSuffix("/") != normalizedPath
             }
         }
         return emptyList()
@@ -245,7 +275,9 @@ actual open class WebDav actual constructor(
                     size = size,
                     contentType = contentType,
                     resourceType = resourceType,
-                    lastModify = lastModify
+                    lastModify = lastModify,
+                    // 条目继承 WebDav 的请求方法: provider 必须一起带上, 否则用条目下载/上传会退回固定凭据
+                    authProvider = authProvider
                 )
                 list.add(webDavFile)
             } catch (e: Exception) {
@@ -347,10 +379,13 @@ actual open class WebDav actual constructor(
         val url = httpUrl ?: throw WebDavException("WebDav下载出错\nurl为空")
         kotlin.runCatching {
             withContext(Dispatchers.Default) {
-                val channel: ByteReadChannel = webDavClient.get(url) {
+                // 块式执行: 普通 get 会先把整份响应存进内存 (saveBody), 大文件等于整本缓存一次;
+                // 块内边下边写, 响应体只在写入过程中流转。状态码语义不变 (错误页字节照旧落地)。
+                webDavClient.prepareGet(url) {
                     header(authorization.name, authorization.data)
-                }.bodyAsChannel()
-                copyToFileAtomically(savedPath, channel)
+                }.execute { resp ->
+                    copyToFileAtomically(savedPath, resp.bodyAsChannel())
+                }
             }
         }.onFailure {
             currentCoroutineContext().ensureActive()
@@ -459,7 +494,12 @@ actual open class WebDav actual constructor(
      * 注: 本方法是同步 (非 suspend) 函数, 但 Ktor 必须 suspend; 用 [runBlockingInScope] 阻塞。
      * Kotlin/Native 主线程调用 runBlocking 可能 deadlock, 调用方需在后台线程使用。
      */
-    actual fun readRange(offset: Long, length: Int, fileSize: Long): ByteArray {
+    actual fun readRange(
+        offset: Long,
+        length: Int,
+        fileSize: Long,
+        onBytes: ((Long, Long, BufferedSource) -> Unit)?
+    ): ByteArray {
         if (length <= 0) return ByteArray(0)
         if (fileSize in 1..offset) return ByteArray(0)
 
@@ -472,17 +512,39 @@ actual open class WebDav actual constructor(
 
         val url = httpUrl ?: throw WebDavException("Invalid WebDAV URL")
         return runBlockingInScope(EmptyCoroutineContext) {
-            val resp = webDavClient.get(url) {
+            // 块式执行 (prepareGet + execute): 普通 get 会先把响应体整体存进内存 (saveBody),
+            // 有回调时进度失去"边下边报"的意义, 无回调时也多一份完整缓冲; 块内才是真实消费。
+            webDavClient.prepareGet(url) {
                 header(authorization.name, authorization.data)
                 header("Range", range)
+            }.execute { resp ->
+                if (resp.status.value == 200) {
+                    throw WebDavException("Server does not support Range requests")
+                }
+                if (!resp.status.isSuccess()) {
+                    throw WebDavException("HTTP request failed: ${resp.status.value}")
+                }
+                if (onBytes == null) return@execute resp.bodyAsBytes()
+                val total = resp.headers[HttpHeaders.ContentLength]?.toLongOrNull() ?: -1L
+                val channel = resp.bodyAsChannel()
+                val out = Buffer()
+                val buffer = ByteArray(RANGE_READ_BUFFER_SIZE)
+                var read = 0L
+                while (true) {
+                    val n = channel.readAvailable(buffer, 0, buffer.size)
+                    if (n == -1) break
+                    if (n > 0) {
+                        out.write(buffer, 0, n)
+                        read += n
+                        // 窥视源指向本次响应已读字节 (不消费), 调用方据此解析自身头部
+                        onBytes(read, total, out.peek())
+                    }
+                }
+                // readAvailable 见到通道关闭即返回 -1, 读异常只存在于关闭原因里: 不传播会把
+                // 半截响应当作完整内容交给调用方 (头部解析/完整性判定都会基于残缺字节)
+                channel.closedCause?.let { throw it }
+                out.readByteArray()
             }
-            if (resp.status.value == 200) {
-                throw WebDavException("Server does not support Range requests")
-            }
-            if (!resp.status.isSuccess()) {
-                throw WebDavException("HTTP request failed: ${resp.status.value}")
-            }
-            resp.bodyAsBytes()
         }
     }
 

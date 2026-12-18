@@ -28,6 +28,7 @@ import io.legado.app.model.webBook.WebBook.getBookListAwait
 import io.legado.app.model.webBook.mergeExploreOptionDefinitions
 import io.legado.app.model.webBook.pluginFilterSessionOf
 import io.legado.app.utils.concurrent.newConcurrentSet
+import io.legado.app.utils.ignoreError
 import io.legado.app.utils.stackTraceStr
 import io.legado.app.utils.throttleLatest
 import kotlinx.atomicfu.locks.SynchronizedObject
@@ -166,6 +167,11 @@ class ExploreShowViewModelShared(
     /** 原始发现 URL (含参数 chip, 解析后填入 [exploreOptions])。 */
     private var rawExploreUrl: String? = null
 
+    private var responseUrl: String? = null
+
+    /** 当前发现页响应地址，与列表规则的 baseUrl 一致。 */
+    val loginBaseUrl: String? get() = synchronized(stateLock) { responseUrl }
+
     /** 发现分类名 (PinnedExplore.categoryName 用)。 */
     var exploreName: String? = null
         private set
@@ -179,6 +185,12 @@ class ExploreShowViewModelShared(
 
     /** 搜索模式的搜索词 (WebBook isSearch=true 时作为 key 传入)。 */
     private var searchKeyword: String? = null
+
+    /** 搜索模式的已选标签值 (WebBook isSearch=true 时随请求注入)。 */
+    private var searchTagValues: List<String?> = emptyList()
+
+    /** 搜索模式的已选标签显示名 (仅展示用; 与 [searchTagValues] 同序)。 */
+    private var searchTagNames: List<String> = emptyList()
 
     /** 页面会话唯一状态: 定义 + 原始选择 (快照即 UI 数据), 所有提交经 [stateLock] 串行。 */
     private val stateLock = SynchronizedObject()
@@ -302,12 +314,20 @@ class ExploreShowViewModelShared(
      *
      * 与发现模式差异: [explore] 走搜索规则 (isSearch=true); [rawExploreUrl] 存书源
      * searchUrl; [exploreName] 存搜索词。
+     *
+     * @param tagValues 搜索页已选标签值 (无标签入口为空): 与搜索页按源区块同条件
+     * @param tagNames 搜索页已选标签显示名: 仅展示 (标题/收藏后缀), 不进入请求
      */
-    fun initDataSearch(source: BookSource, keyword: String) {
+    fun initDataSearch(
+        source: BookSource,
+        keyword: String,
+        tagValues: List<String?> = emptyList(),
+        tagNames: List<String> = emptyList(),
+    ) {
         val session = beginSession()
         scope.launch(IoDispatcher) {
             if (!isSessionCurrent(session)) return@launch
-            applySession(session, source, keyword, source.searchUrl, true, keyword)
+            applySession(session, source, keyword, source.searchUrl, true, keyword, tagValues, tagNames)
         }
     }
 
@@ -326,9 +346,12 @@ class ExploreShowViewModelShared(
             pluginExploreFilters = null
             bookSource = null
             rawExploreUrl = null
+            responseUrl = null
             exploreName = null
             isSearchMode = false
             searchKeyword = null
+            searchTagValues = emptyList()
+            searchTagNames = emptyList()
             exploreSlot.cancel()
             _pageState.value = ExplorePageState(requestId = requestId, loading = true)
         }
@@ -347,6 +370,8 @@ class ExploreShowViewModelShared(
         url: String?,
         searchMode: Boolean,
         keyword: String?,
+        tagValues: List<String?> = emptyList(),
+        tagNames: List<String> = emptyList(),
     ) {
         synchronized(stateLock) {
             if (sessionId != session) return
@@ -355,6 +380,8 @@ class ExploreShowViewModelShared(
             rawExploreUrl = url
             isSearchMode = searchMode
             searchKeyword = keyword
+            searchTagValues = tagValues
+            searchTagNames = tagNames
         }
         _sourceReadyFlow.tryEmit(Unit)
         _upStarFlow.value = isFavorite()
@@ -379,8 +406,13 @@ class ExploreShowViewModelShared(
         val url = rawExploreUrl ?: return false
         // searchKey 维度参与匹配: 搜索类收藏与发现类收藏的 categoryUrl 同源时不互混
         val searchKey = if (isSearchMode) searchKeyword else null
+        // 标签维度同参: 同源同词但标签不同的收藏是不同取数条件
+        val tagValues = if (isSearchMode) searchTagValues else emptyList()
         val favorites = PinnedExploreHelp.getPinnedExplores()
-        return favorites.any { it.sourceUrl == sourceUrl && it.categoryUrl == url && it.searchKey == searchKey }
+        return favorites.any {
+            it.sourceUrl == sourceUrl && it.categoryUrl == url &&
+                it.searchKey == searchKey && it.tagValues == tagValues
+        }
     }
 
     /**
@@ -394,10 +426,13 @@ class ExploreShowViewModelShared(
         val categoryName = exploreName ?: return
         val categoryUrl = rawExploreUrl ?: return
         val searchKey = if (isSearchMode) searchKeyword else null
+        val tagValues = if (isSearchMode) searchTagValues else emptyList()
+        val tagNames = if (isSearchMode) searchTagNames else emptyList()
 
         val favorites = PinnedExploreHelp.getPinnedExplores()
         val existing = favorites.find {
-            it.sourceUrl == sourceUrl && it.categoryUrl == categoryUrl && it.searchKey == searchKey
+            it.sourceUrl == sourceUrl && it.categoryUrl == categoryUrl &&
+                it.searchKey == searchKey && it.tagValues == tagValues
         }
         if (existing != null) {
             PinnedExploreHelp.removePinnedExplore(existing)
@@ -408,7 +443,9 @@ class ExploreShowViewModelShared(
                     sourceName,
                     categoryName,
                     categoryUrl,
-                    searchKey
+                    searchKey,
+                    tagValues,
+                    tagNames,
                 )
             )
         }
@@ -567,6 +604,7 @@ class ExploreShowViewModelShared(
                 paginationInterrupted = false
                 pager.reset()
                 books.clear()
+                responseUrl = null
             }
             val source = bookSource
             if (source == null) {
@@ -594,6 +632,7 @@ class ExploreShowViewModelShared(
                 fresh = pager.page == 1 && pager.nextPageUrl == null,
                 isSearch = isSearchMode,
                 filters = pluginExploreFilters,
+                tags = searchTagValues,
                 selections = _optionsFlow.value.associate {
                     it.name to it.selectionSnapshot()
                 },
@@ -647,13 +686,21 @@ class ExploreShowViewModelShared(
                         }
                     },
                     optionSelections = request.selections,
+                    tags = request.tags,
+                    onResponse = { response ->
+                        synchronized(stateLock) {
+                            if (requestId == request.id && !request.isSearch) {
+                                responseUrl = response.url
+                            }
+                        }
+                    },
                 )
             }
             val (items, filteredCount) = SearchBookFilter.apply(pageResult.books)
             synchronized(stateLock) {
                 if (requestId != request.id) return
                 val prevSize = books.size
-                items.forEach { b -> books.getOrPut(b.bookUrl) { b } }
+                items.forEach { b -> if (b.bookUrl !in books) books[b.bookUrl] = b }
                 pager.advance(pageResult, prevSize, books.size)
                 _pageState.value = ExplorePageState(
                     requestId = request.id,
@@ -669,7 +716,7 @@ class ExploreShowViewModelShared(
                 )
             }
             if (filteredCount > 0) {
-                runCatching {
+                ignoreError {
                     Toasters.get().toast(
                         syncGetString("source_filter_rule_filtered_count", filteredCount)
                     )
@@ -681,6 +728,7 @@ class ExploreShowViewModelShared(
                 if (requestId != request.id) return
                 val message = "参数选择已失效，请刷新或重新选择"
                 books.clear()
+                responseUrl = null
                 pager.reset()
                 _pageState.value = ExplorePageState(
                     requestId = request.id,
@@ -733,6 +781,8 @@ class ExploreShowViewModelShared(
         val fresh: Boolean,
         val isSearch: Boolean,
         val filters: PluginFilterSession?,
+        /** 搜索已选标签值 (isSearch=true 时注入请求)。 */
+        val tags: List<String?>,
         val selections: Map<String, ExploreOptionSelection>,
     )
 

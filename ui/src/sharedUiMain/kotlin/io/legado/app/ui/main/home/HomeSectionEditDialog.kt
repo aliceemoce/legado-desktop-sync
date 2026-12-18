@@ -1,4 +1,4 @@
-﻿package io.legado.app.ui.main.home
+package io.legado.app.ui.main.home
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -30,8 +30,11 @@ import androidx.compose.ui.unit.sp
 import io.legado.app.constant.EventBus
 import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.BookSource
+import io.legado.app.data.entities.BookSourcePart
 import io.legado.app.data.entities.HomeSection
 import io.legado.app.data.entities.PinnedExplore
+import io.legado.app.data.entities.rule.ExploreKind
+import io.legado.app.data.entities.tagFilterSuffix
 import io.legado.app.help.HomeTabHelpShared
 import io.legado.app.help.PinnedExploreHelp
 import io.legado.app.help.coroutine.IoDispatcher
@@ -79,27 +82,77 @@ import legado.ui.generated.resources.search
 import org.jetbrains.compose.resources.stringResource
 
 /**
+ * 添加栏目流程从前置选择弹窗带入配置弹窗的初始选择 (仅 editing == null 时使用)。
+ */
+data class HomeSectionInitialSelection(
+    val source: BookSource,
+    val exploreUrl: String,
+    val exploreName: String,
+    val searchKey: String? = null,
+    val tagValues: List<String?> = emptyList(),
+    val tagNames: List<String> = emptyList(),
+)
+
+/** 加载主页栏目选择的收藏列表 */
+internal suspend fun loadPinnedExplores(): List<PinnedExplore> =
+    withContext(IoDispatcher) { PinnedExploreHelp.getPinnedExplores() }
+
+/** 按书源地址查询书源 */
+internal suspend fun findBookSource(sourceUrl: String): BookSource? =
+    withContext(IoDispatcher) { AppDbProviders.get().bookSourceDao.getBookSource(sourceUrl) }
+
+/** 加载已启用发现的全部书源分片 */
+internal suspend fun loadEnabledExploreSources(): List<BookSourcePart> =
+    withContext(IoDispatcher) { AppDbProviders.get().bookSourceDao.flowExplore(enabled = true).first() }
+
+/** 解析书源的有效发现分类 (过滤无 url 项); 空结果时 toast [emptyHint] 并返回 null */
+internal suspend fun resolveExploreKinds(source: BookSource, emptyHint: String): List<ExploreKind>? {
+    val kinds = withContext(IoDispatcher) {
+        runCatching { source.exploreKinds() }.getOrDefault(emptyList())
+    }.filter { !it.url.isNullOrBlank() }
+    if (kinds.isEmpty()) {
+        Toasters.get().toast(emptyHint)
+        return null
+    }
+    return kinds
+}
+
+/**
  * 主页展示项新增/编辑对话框，下沉自 app 端同名 DialogFragment (dialog_home_section_edit.xml)。
  * 三级联动：收藏 → 直接落 源+分类；书源 → 清空分类；分类 → 需先选书源。
+ * [initial] 仅用于新增流程预填入口选择, 后续仍可按三项入口重新选择。
  */
 @Composable
 fun HomeSectionEditDialog(
     tabTitle: String,
     editing: HomeSection? = null,
+    initial: HomeSectionInitialSelection? = null,
     onDismiss: () -> Unit,
 ) {
     val colors = AppTheme.colors
     val scope = rememberCoroutineScope()
 
-    var title by remember(editing) { mutableStateOf(editing?.title.orEmpty()) }
-    var style by remember(editing) {
+    var title by remember(editing, initial) { mutableStateOf(editing?.title.orEmpty()) }
+    var style by remember(editing, initial) {
         mutableStateOf(editing?.style ?: HomeSection.STYLE_COVER_ROW)
     }
-    var coverVideo by remember(editing) { mutableStateOf(editing?.coverVideo == true) }
-    var selectedSource by remember(editing) { mutableStateOf<BookSource?>(null) }
-    var selectedExploreUrl by remember(editing) { mutableStateOf(editing?.exploreUrl) }
-    var selectedExploreName by remember(editing) { mutableStateOf(editing?.exploreName) }
-    var selectedSearchKey by remember(editing) { mutableStateOf(editing?.searchKey) }
+    var coverVideo by remember(editing, initial) { mutableStateOf(editing?.coverVideo == true) }
+    var selectedSource by remember(editing, initial) { mutableStateOf(initial?.source) }
+    var selectedExploreUrl by remember(editing, initial) {
+        mutableStateOf(editing?.exploreUrl ?: initial?.exploreUrl)
+    }
+    var selectedExploreName by remember(editing, initial) {
+        mutableStateOf(editing?.exploreName ?: initial?.exploreName)
+    }
+    var selectedSearchKey by remember(editing, initial) {
+        mutableStateOf(editing?.searchKey ?: initial?.searchKey)
+    }
+    var selectedSearchTagValues by remember(editing, initial) {
+        mutableStateOf(editing?.tagValues ?: initial?.tagValues.orEmpty())
+    }
+    var selectedSearchTagNames by remember(editing, initial) {
+        mutableStateOf(editing?.tagNames ?: initial?.tagNames.orEmpty())
+    }
     var pinnedExplores by remember { mutableStateOf<List<PinnedExplore>>(emptyList()) }
 
     // 三个选择器各自的候选项 (非空即展示对应选择弹窗)
@@ -118,11 +171,9 @@ fun HomeSectionEditDialog(
 
     // 对照原版 loadData: 拉收藏列表 + 按 sourceUrl 回填已选书源
     LaunchedEffect(editing) {
-        pinnedExplores = withContext(IoDispatcher) { PinnedExploreHelp.getPinnedExplores() }
+        pinnedExplores = loadPinnedExplores()
         editing?.let { section ->
-            selectedSource = withContext(IoDispatcher) {
-                AppDbProviders.get().bookSourceDao.getBookSource(section.sourceUrl)
-            }
+            selectedSource = findBookSource(section.sourceUrl)
         }
     }
 
@@ -139,7 +190,9 @@ fun HomeSectionEditDialog(
         selectedExploreName == null -> stringResource(Res.string.current_selection, sourceName)
         else -> stringResource(
             Res.string.current_selection,
-            "$sourceName · ${selectedExploreName.orEmpty()}",
+            "$sourceName · ${selectedExploreName.orEmpty()}" +
+                selectedSearchTagNames.tagFilterSuffix()
+                    .ifEmpty { selectedSearchTagValues.tagFilterSuffix() },
         )
     }
 
@@ -169,6 +222,8 @@ fun HomeSectionEditDialog(
             sortOrder = editing?.sortOrder ?: HomeTabHelpShared.getSections(tabTitle).size,
             coverVideo = coverVideo,
             searchKey = selectedSearchKey,
+            tagValues = selectedSearchTagValues,
+            tagNames = selectedSearchTagNames,
         )
         if (newSection.style == HomeSection.STYLE_INFINITE_GRID) {
             val existingInfinite = HomeTabHelpShared.getSections(tabTitle)
@@ -218,9 +273,7 @@ fun HomeSectionEditDialog(
     /** 对照 pickSource: 拉启用发现的书源分片列表, 空则 toast */
     fun pickSource() {
         scope.launch {
-            val parts = withContext(IoDispatcher) {
-                AppDbProviders.get().bookSourceDao.flowExplore(enabled = true).first()
-            }
+            val parts = loadEnabledExploreSources()
             if (parts.isEmpty()) {
                 Toasters.get().toast(exploreEmptyText)
                 return@launch
@@ -236,13 +289,7 @@ fun HomeSectionEditDialog(
             return
         }
         scope.launch {
-            val kinds = withContext(IoDispatcher) {
-                runCatching { source.exploreKinds() }.getOrDefault(emptyList())
-            }.filter { !it.url.isNullOrBlank() }
-            if (kinds.isEmpty()) {
-                Toasters.get().toast(noExploreText)
-                return@launch
-            }
+            val kinds = resolveExploreKinds(source, noExploreText) ?: return@launch
             categoryOptions = kinds.map { CategoryLabel(it.title, it.url.orEmpty()) }
         }
     }
@@ -365,14 +412,12 @@ fun HomeSectionEditDialog(
         HomeSearchPickDialog(
             title = pickFavoriteText,
             items = options,
-            label = { "${it.sourceName} · ${it.categoryName}" },
+            label = { "${it.sourceName} · ${it.categoryName}${it.tagSuffix()}" },
             onDismiss = { favoriteOptions = null },
         ) { fav ->
             favoriteOptions = null
             scope.launch {
-                val source = withContext(IoDispatcher) {
-                    AppDbProviders.get().bookSourceDao.getBookSource(fav.sourceUrl)
-                }
+                val source = findBookSource(fav.sourceUrl)
                 if (source == null) {
                     Toasters.get().toast(noExploreText)
                     return@launch
@@ -381,6 +426,8 @@ fun HomeSectionEditDialog(
                 selectedExploreUrl = fav.categoryUrl
                 selectedExploreName = fav.categoryName
                 selectedSearchKey = fav.searchKey
+                selectedSearchTagValues = fav.tagValues
+                selectedSearchTagNames = fav.tagNames
             }
         }
     }
@@ -393,14 +440,14 @@ fun HomeSectionEditDialog(
         ) { part ->
             sourceOptions = null
             scope.launch {
-                val source = withContext(IoDispatcher) {
-                    AppDbProviders.get().bookSourceDao.getBookSource(part.url)
-                } ?: return@launch
+                val source = findBookSource(part.url) ?: return@launch
                 selectedSource = source
                 // 换源后分类必须重选 (对照原版 pickSource 清空 exploreUrl/Name)
                 selectedExploreUrl = null
                 selectedExploreName = null
                 selectedSearchKey = null
+                selectedSearchTagValues = emptyList()
+                selectedSearchTagNames = emptyList()
             }
         }
     }
@@ -415,6 +462,8 @@ fun HomeSectionEditDialog(
             selectedExploreUrl = kind.url
             selectedExploreName = kind.title
             selectedSearchKey = null
+            selectedSearchTagValues = emptyList()
+            selectedSearchTagNames = emptyList()
         }
     }
 }
@@ -460,10 +509,10 @@ private fun StyleRadio(text: String, selected: Boolean, onClick: () -> Unit) {
 /**
  * 通用搜索选择弹窗，下沉自原版私有泛型 `searchPick`：
  * 搜索框在顶栏内 (放大镜进搜索态, 退出叉退搜索态) 即时按 label 模糊过滤，
- * 列表撑满正文区，点击回调后关闭。
+ * 列表撑满正文区，点击回调后关闭。添加栏目流程复用同一弹窗。
  */
 @Composable
-private fun <T> HomeSearchPickDialog(
+internal fun <T> HomeSearchPickDialog(
     title: String,
     items: List<T>,
     label: (T) -> String,

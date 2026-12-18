@@ -32,6 +32,7 @@ import io.legado.app.model.bakeCoverImageFile
 import io.legado.app.model.bakedImagePath
 import io.legado.app.model.deleteImageIfUnreferenced
 import io.legado.app.notificationManager
+import io.legado.app.ui.audio.AudioDirect
 import io.legado.app.ui.book.video.ExternalVideoHandle
 import io.legado.app.ui.root.AppRoute
 import io.legado.app.ui.root.BrowserService
@@ -68,6 +69,7 @@ import io.legado.app.utils.displayName
 import io.legado.app.utils.find
 import io.legado.app.utils.getFile
 import io.legado.app.utils.hasPlayableScheme
+import io.legado.app.utils.ignoreError
 import io.legado.app.utils.list
 import io.legado.app.utils.openUrl
 import io.legado.app.utils.realScreenSize
@@ -167,12 +169,14 @@ private class AndroidFilePickerService(
             uris.mapNotNull { uri ->
                 // ACTION_OPEN_DOCUMENT 默认只给到进程结束的读权限, 不落常驻权限时重启后书文件读不开;
                 // 提供方拒绝时记日志 (该文件当次仍可导入, 只是重启后需重选)
-                runCatching {
+                try {
                     App.instance.contentResolver.takePersistableUriPermission(
                         uri, Intent.FLAG_GRANT_READ_URI_PERMISSION,
                     )
-                }.onFailure {
-                    AppLog.put("文件选择器未取得常驻读权限: $uri\n${it.localizedMessage}", it)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    AppLog.put("文件选择器未取得常驻读权限: $uri\n${e.localizedMessage}", e)
                 }
                 PickedFile(uri.toString(), fileNameOf(uri) ?: uri.toString())
             }
@@ -271,7 +275,7 @@ private class AndroidFilePickerService(
         val tempDir = File(App.instance.cacheDir, "file_picker")
         val file = File(path)
         if (file.parentFile?.absolutePath == tempDir.absolutePath) {
-            runCatching { file.delete() }
+            ignoreError { file.delete() }
         }
     }
 
@@ -324,10 +328,12 @@ private class AndroidFilePickerService(
         withContext(Dispatchers.IO) {
             val modeFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION or
                 Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-            runCatching {
+            try {
                 App.instance.contentResolver.takePersistableUriPermission(uri, modeFlags)
-            }.onFailure {
-                AppLog.put("AndroidFilePickerService.pickDirectory takePersistableUriPermission 失败: ${it.localizedMessage}")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                AppLog.put("AndroidFilePickerService.pickDirectory takePersistableUriPermission 失败: ${e.localizedMessage}")
             }
             AndroidDirAuthorizations.remember(uri.toString(), usage)
         }
@@ -422,8 +428,13 @@ private class AndroidShareService(
             activity.share(uri, mimeType)
         } else {
             // 纯路径走 FileProvider 转换 (对照 Context.share(File) 扩展)
-            kotlin.runCatching { activity.share(File(filePath), mimeType) }
-                .onFailure { AppLog.put("AndroidShareService.shareFile 失败: ${it.localizedMessage}") }
+            try {
+                activity.share(File(filePath), mimeType)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                AppLog.put("AndroidShareService.shareFile 失败: ${e.localizedMessage}")
+            }
         }
     }
 }
@@ -631,7 +642,7 @@ private class AndroidMediaService : MediaService {
         stopMedia()
         val newPlayer = MediaPlayer()
         player = newPlayer
-        runCatching {
+        try {
             newPlayer.setOnPreparedListener { it.start() }
             newPlayer.setOnCompletionListener { completed ->
                 completed.release()
@@ -645,21 +656,28 @@ private class AndroidMediaService : MediaService {
             }
             newPlayer.setDataSource(App.instance, url.toUri(), headers)
             newPlayer.prepareAsync()
-        }.onFailure {
-            AppLog.put("AndroidMediaService.playMedia 失败: ${it.localizedMessage}")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            AppLog.put("AndroidMediaService.playMedia 失败: ${e.localizedMessage}")
             newPlayer.release()
             if (player === newPlayer) player = null
         }
     }
 
     override fun pauseMedia() {
-        runCatching { player?.takeIf { it.isPlaying }?.pause() }
-            .onFailure { AppLog.put("AndroidMediaService.pauseMedia 失败: ${it.localizedMessage}") }
+        try {
+            player?.takeIf { it.isPlaying }?.pause()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            AppLog.put("AndroidMediaService.pauseMedia 失败: ${e.localizedMessage}")
+        }
     }
 
     override fun stopMedia() {
         player?.let { current ->
-            runCatching { current.stop() }
+            ignoreError { current.stop() }
             current.release()
         }
         player = null
@@ -668,7 +686,7 @@ private class AndroidMediaService : MediaService {
 
 private class AndroidNotificationService : NotificationService {
     override fun notify(id: Int, title: String, content: String) {
-        kotlin.runCatching {
+        try {
             val notification = NotificationCompat.Builder(App.instance, CHANNEL_ID_DEFAULT)
                 .setSmallIcon(android.R.drawable.ic_dialog_info)
                 .setContentTitle(title)
@@ -676,8 +694,10 @@ private class AndroidNotificationService : NotificationService {
                 .setAutoCancel(true)
                 .build()
             notificationManager.notify(id, notification)
-        }.onFailure {
-            AppLog.put("AndroidNotificationService.notify 失败: ${it.localizedMessage}")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            AppLog.put("AndroidNotificationService.notify 失败: ${e.localizedMessage}")
         }
     }
 
@@ -708,7 +728,8 @@ private class AndroidExternalRequestService : ExternalRequestService {
  *
  * scheme 区分:
  * - 视频直投 (content/file/http(s) 命中 MIME 或视频扩展名) → [LaunchRequest.OpenRoute] 播放页
- *   (**排在下面书籍分流之前**, 见 [videoDirectTarget]; mp4 不是书, 落到 ImportFile 会被导入流程判不支持)
+ * - 音频直投 (content/file 命中音频 MIME 或音频扩展名) → [LaunchRequest.OpenRoute] 音频页
+ *   (**排在下面书籍分流之前**, 见 [audioDirectTarget]; mp3 不是书, 落到 ImportFile 会被导入流程判不支持)
  * - content/file/app → [LaunchRequest.ImportFile] (消费侧直接交平台文件关联分发)
  * - legado/yuedu/其他 → [LaunchRequest.DeepLink] (legado 系由 [LegadoDeepLinkHandler] 进一步接管导入对话框)
  *
@@ -777,6 +798,11 @@ fun Intent.toLaunchRequest(): LaunchRequest? {
             videoDirectTarget()?.let {
                 return LaunchRequest.OpenRoute(AppRoute.VideoPlay(it))
             }
+            // 音频排在书籍分流之前: 外部给的 mp3/m4a/aac/flac/wav 是可直接播的本地媒体,
+            // 不是书也不是书源网页 (落到 ImportFile 会被当未知文件询问是否导成书)
+            audioDirectTarget()?.let {
+                return LaunchRequest.OpenRoute(it)
+            }
             dataString?.let { url ->
                 // scheme 按 RFC 3986 大小写不敏感 (iOS/鸿蒙两端都已 lowercase): 旧写法拿原始
                 // scheme 比, 大写 scheme 的 URI 会落 DeepLink 而非文件导入
@@ -794,6 +820,9 @@ fun Intent.toLaunchRequest(): LaunchRequest? {
             // 分享的可播地址排在文本分流之前: 它已经是能播的东西, 不是书也不是搜索词
             videoDirectTarget()?.let {
                 return LaunchRequest.OpenRoute(AppRoute.VideoPlay(it))
+            }
+            audioDirectTarget()?.let {
+                return LaunchRequest.OpenRoute(it)
             }
             @Suppress("DEPRECATION")
             getParcelableExtra<Uri>(Intent.EXTRA_STREAM)?.let {
@@ -874,6 +903,54 @@ private fun videoTargetOfUri(
         mime = hlsFormatMimeOf(declaredType, displayName),
     ) ?: return null
     // content:// 地址在此刻打开并持有句柄
+    if (address.startsWith("content://", ignoreCase = true)) {
+        ExternalVideoHandle.hold(App.instance, address)
+    }
+    return target
+}
+
+/**
+ * 外部投递的音频 → 音频页直投载荷 (判据唯一来源: shared [AudioDirect], 四端共用一份)。
+ *
+ * 覆盖两种投递形态:
+ * - `ACTION_VIEW`: [data] 是 content/file URI (文件管理器“打开方式”)
+ * - `ACTION_SEND`: [Intent.EXTRA_STREAM] 是音频 URI (分享面板)
+ *
+ * MIME 与显示名两路判据缺一不可 (同视频: content://.../audio/123 的末段是数字 id,
+ * 只有 MIME 能认), 所以把 `type` 与 `DISPLAY_NAME` 合成 `mimeIsAudio` 交 [AudioDirect]。
+ *
+ * @return null = 这不是清单内的本地音频, 调用方继续按书 / JSON / 文本原链路处理
+ */
+fun Intent.audioDirectTarget(): AppRoute.AudioDirect? {
+    val mimeIsAudio = AudioDirect.isAudioMime(type)
+    return when (action) {
+        Intent.ACTION_VIEW -> data?.let { audioTargetOfUri(it, mimeIsAudio) }
+
+        Intent.ACTION_SEND -> {
+            @Suppress("DEPRECATION")
+            val stream = getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+            stream?.let { audioTargetOfUri(it, mimeIsAudio) }
+        }
+
+        else -> null
+    }
+}
+
+/** URI → 音频直投载荷: 补显示名 (标题 + 扩展名判据), 其余判定全在 [AudioDirect]。 */
+private fun audioTargetOfUri(
+    uri: Uri,
+    mimeIsAudio: Boolean,
+): AppRoute.AudioDirect? {
+    val address = uri.toString()
+    if (!address.hasPlayableScheme()) return null
+    val displayName = uri.displayName(App.instance)
+    val target = AudioDirect.targetFor(
+        address = address,
+        // DISPLAY_NAME 命中音频后缀 等同于 MIME 命中 (content URI 的末段常不是文件名)
+        mimeIsAudio = mimeIsAudio || displayName?.matches(AppPattern.audioFileRegex) == true,
+        title = displayName,
+    ) ?: return null
+    // content:// 地址在此刻打开并持有句柄 (音频页起播前授权不会失效)
     if (address.startsWith("content://", ignoreCase = true)) {
         ExternalVideoHandle.hold(App.instance, address)
     }

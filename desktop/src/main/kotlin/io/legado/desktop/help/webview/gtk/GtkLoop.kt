@@ -3,17 +3,21 @@ package io.legado.desktop.help.webview.gtk
 import com.sun.jna.Pointer
 import io.legado.app.constant.AppConst
 import io.legado.app.constant.AppLog
+import io.legado.app.utils.ignoreError
+import kotlinx.coroutines.CancellationException
 import io.legado.desktop.help.webview.gtk.GtkLibs.AsyncReadyCallback
 import io.legado.desktop.help.webview.gtk.GtkLibs.GErrorRef
 import io.legado.desktop.help.webview.gtk.GtkLoop.await
 import io.legado.desktop.help.webview.gtk.GtkLoop.post
 import kotlinx.coroutines.future.await
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeout
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.resumeWithException
 
 /**
  * 专用 GTK 线程 + GLib 主循环 (模式同 Windows 的 [io.legado.desktop.help.webview.win.WebView2Loop])。
@@ -124,12 +128,14 @@ internal object GtkLoop {
      * gtk_initialized 守护跳过全局初始化, 只重新取默认显示 (已设则直接返回)。
      */
     private fun runLoop(gen: Generation) {
-        runCatching {
+        try {
             // gtk_init_check 只在 GTK 线程调用; 传入 null 即可 (JNA 无 argc/argv)
             if (GtkLibs.gtk.gtk_init_check(null, null) == 0) {
                 gen.failure = "gtk_init_check 失败 (无显示环境?)"
             }
-        }.onFailure { e ->
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
             gen.failure = "gtk_init_check 异常: ${e.message}"
         }
         val inited = gen.failure == null
@@ -139,9 +145,11 @@ internal object GtkLoop {
         if (!inited) return
         // GTK 主循环: 阻塞迭代直到线程中断 (守护线程随进程退出)
         while (!Thread.currentThread().isInterrupted) {
-            runCatching {
+            try {
                 GtkLibs.glib.g_main_context_iteration(null, 1 /* TRUE 阻塞 */)
-            }.onFailure { e ->
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
                 AppLog.put("GTK 主循环异常", e)
                 break
             }
@@ -163,8 +171,13 @@ internal object GtkLoop {
             override fun invoke(userData: Pointer?): Int {
                 // JNA 回调被 GC 后 GTK 调用即崩, 执行完才允许释放引用
                 synchronized(pendingIdles) { pendingIdles.remove(this) }
-                runCatching { block() }
-                    .onFailure { AppLog.put("GTK 任务执行异常", it) }
+                try {
+                    block()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    AppLog.put("GTK 任务执行异常", e)
+                }
                 return 0 // G_SOURCE_REMOVE: 一次性
             }
         }
@@ -194,6 +207,22 @@ internal object GtkLoop {
         }
         return withTimeout(AppConst.timeLimit) { future.await() }
     }
+
+    /** 创建结果未交给调用方时，由 [release] 投递回 GTK 线程释放。 */
+    suspend fun <T : Any> awaitCancellable(block: () -> T?, release: (T) -> Unit): T? =
+        suspendCancellableCoroutine { cont ->
+            post {
+                if (cont.isActive) {
+                    val value = try {
+                        block()
+                    } catch (error: Throwable) {
+                        cont.resumeWithException(error)
+                        return@post
+                    }
+                    cont.resume(value) { _, resource, _ -> resource?.let(release) }
+                }
+            }
+        }
 
     // ==================== GTK 线程内同步等待异步回调的驱动工具 ====================
 
@@ -249,7 +278,7 @@ internal object GtkLoop {
     /** GAsync 调用的统一错误读取: 读 GError message 并释放。 */
     fun errorMessage(error: GErrorRef?): String? {
         val msg = error?.message()
-        error?.errorPointer()?.let { runCatching { GtkLibs.glib.g_error_free(it) } }
+        error?.errorPointer()?.let { ignoreError { GtkLibs.glib.g_error_free(it) } }
         return msg
     }
 }

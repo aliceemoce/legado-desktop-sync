@@ -10,6 +10,7 @@ import io.legado.app.utils.FileDoc
 import io.legado.app.utils.exists
 import io.legado.app.utils.find
 import io.legado.app.utils.inputStream
+import io.legado.app.utils.ignoreError
 import io.legado.app.utils.isContentScheme
 import io.legado.app.utils.isUri
 import io.legado.app.utils.parseToUri
@@ -81,7 +82,7 @@ class AndroidLocalBookLocator : LocalBookLocator {
         val uri = ref.parseToUri()
         if (!isRegularFile(uri)) return false
         val stream = uri.inputStream(App.instance).getOrNull() ?: return false
-        runCatching { stream.close() }
+        ignoreError { stream.close() }
         return true
     }
 
@@ -105,6 +106,15 @@ class AndroidLocalBookLocator : LocalBookLocator {
     override fun removeLocalPathCache(book: Book) {
         pathCache.remove(book.bookUrl)
     }
+
+    /**
+     * 取压缩包子书对应的原压缩包引用: 在“书籍保存位置”里按 [Book.archiveName] 找同名包
+     * (与 [io.legado.app.help.book.getArchiveUri] 同一套定位, 供压缩包选读优先用本地副本)。
+     *
+     * 找不到/不是压缩包子书返回 null, 调用方回退到远程地址。
+     */
+    override fun getReadableArchiveRef(book: Book): String? =
+        runCatching { book.getArchiveUri()?.toString() }.getOrNull()
 
     /**
      * 解析 bookUrl 为本地文件路径。

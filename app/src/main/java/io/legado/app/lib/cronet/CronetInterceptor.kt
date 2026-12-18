@@ -3,8 +3,10 @@ package io.legado.app.lib.cronet
 import android.annotation.SuppressLint
 import android.os.Build
 import androidx.annotation.Keep
+import io.legado.app.help.config.AppConfig
 import io.legado.app.help.http.CookieJarBridgeHolder
 import io.legado.app.help.http.cookieJarHeader
+import io.legado.app.lib.webdav.WebDavRequestTag
 import io.legado.app.utils.printOnDebug
 import okhttp3.Call
 import okhttp3.CookieJar
@@ -20,10 +22,20 @@ class CronetInterceptor(private val cookieJar: CookieJar) : Interceptor {
 
     @Throws(IOException::class)
     override fun intercept(chain: Interceptor.Chain): Response {
+        // 开关按请求读取: 代理缓存/扩展栈/WebDAV 等派生客户端复用同一实例,
+        // 开关变化无需重建客户端即可跟随
+        if (!AppConfig.isCronet) {
+            return chain.proceed(chain.request())
+        }
         if (chain.call().isCanceled()) {
             throw IOException("Canceled")
         }
         val original: Request = chain.request()
+        // WebDav 请求由 OkHttp 自己处理重定向: 每一跳都要重新校验认证范围并取该跳凭据,
+        // Cronet 在引擎内部发下一跳会绕过这条校验, 故这里直接放行给 OkHttp
+        if (original.tag(WebDavRequestTag::class.java) != null) {
+            return chain.proceed(original)
+        }
         //Cronet未初始化
         if (!CronetLoader.install() || cronetEngine == null) {
             return chain.proceed(original)
@@ -31,8 +43,6 @@ class CronetInterceptor(private val cookieJar: CookieJar) : Interceptor {
         val cronetException: Exception
         try {
             val builder: Request.Builder = original.newBuilder()
-            //移除Keep-Alive,手动设置会导致400 BadRequest
-            builder.removeHeader("Keep-Alive")
             builder.removeHeader("Accept-Encoding")
 
             // https://github.com/gedoor/legado/issues/5025#issuecomment-2851156500

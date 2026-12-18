@@ -5,8 +5,10 @@ import com.fleeksoft.ksoup.parser.Parser
 import io.legado.app.constant.AppLog
 import io.legado.app.exception.NoStackTraceException
 import io.legado.app.help.copyToFileAtomically
+import io.legado.app.help.coroutine.runBlockingInScope
 import io.legado.app.help.coroutine.printStackTraceOnDebug
 import io.legado.app.help.http.OkHttpClientProviders
+import io.legado.app.help.http.newCallConsume
 import io.legado.app.help.http.newCallResponse
 import io.legado.app.help.http.text
 import io.legado.app.model.analyzeRule.AnalyzeUrlCore
@@ -26,6 +28,8 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import okio.Buffer
+import okio.BufferedSource
 import org.intellij.lang.annotations.Language
 import java.io.File
 import java.io.IOException
@@ -36,6 +40,7 @@ import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.coroutines.cancellation.CancellationException
 
 /**
@@ -51,14 +56,16 @@ import kotlin.coroutines.cancellation.CancellationException
 @Suppress("unused", "MemberVisibilityCanBePrivate")
 actual open class WebDav actual constructor(
     actual val path: String,
-    actual val authorization: Authorization
+    actual val authorization: Authorization,
+    private val authProvider: WebDavAuthProvider?
 ) {
     actual companion object {
 
         actual fun fromPath(path: String): WebDav {
             val id = AnalyzeUrlCore(path).serverID ?: throw WebDavException("没有serverID")
             val authorization = Authorization(id)
-            return WebDav(path, authorization)
+            // 自定义服务器的凭据也可能被改: 实际发送一律按本次查到的同一条 Server 记录覆盖
+            return WebDav(path, authorization, serverAuthProvider(id))
         }
 
         // WebDAV getlastmodified 是 RFC 1123 格式 ("Tue, 15 Nov 1994 12:45:26 GMT")。
@@ -89,6 +96,9 @@ actual open class WebDav actual constructor(
                   <resourcetype />
                </prop>
             </propfind>"""
+
+        /** 区间读取的分块大小 (64KB): 复用一块缓冲区, 内存占用与文件体积无关 */
+        private const val RANGE_READ_BUFFER_SIZE = 64 * 1024
     }
 
 
@@ -103,9 +113,29 @@ actual open class WebDav actual constructor(
         }.getOrNull()
     }
     val webDavClient by lazy {
+        // 应用层只打标记: 带标记的请求在 Cronet 拦截器入口原样放行, 重定向由 OkHttp 自己逐跳处理
+        // (类型化重载: key 用 WebDavRequestTag::class.java, 与 Cronet 拦截器的查询同键)
+        val tagInterceptor = Interceptor { chain ->
+            chain.proceed(
+                chain.request().newBuilder()
+                    .tag(WebDavRequestTag::class.java, WebDavRequestTag)
+                    .build()
+            )
+        }
+        // 凭据只在真实发送前处理 (含重定向各跳): 先删掉可能从上一跳继承下来的认证头,
+        // 再按实际 URL 判范围并写唯一新头; 取不到就不发。
         val authInterceptor = Interceptor { chain ->
-            var request = chain.request()
-            if (request.url.host.equals(host, true)) {
+            var request = chain.request().newBuilder().removeHeader(authorization.name).build()
+            val provider = authProvider
+            if (provider != null) {
+                val current = runBlockingInScope(EmptyCoroutineContext) {
+                    provider.authorizationFor(request.url.toString())
+                } ?: throw IOException("WebDav 请求不在当前配置范围内: ${request.url}")
+                request = request
+                    .newBuilder()
+                    .header(current.name, current.data)
+                    .build()
+            } else if (request.url.host.equals(host, true)) {
                 request = request
                     .newBuilder()
                     .header(authorization.name, authorization.data)
@@ -115,7 +145,7 @@ actual open class WebDav actual constructor(
         }
         OkHttpClientProviders.get().okHttpClient.newBuilder().run {
             callTimeout(0, TimeUnit.SECONDS)
-            interceptors().add(0, authInterceptor)
+            interceptors().add(0, tagInterceptor)
             addNetworkInterceptor(authInterceptor)
             build()
         }
@@ -146,9 +176,9 @@ actual open class WebDav actual constructor(
     @Throws(WebDavException::class, CancellationException::class)
     actual suspend fun listFiles(): List<WebDavFile> {
         propFindResponse()?.let { body ->
-            val normalizedPath = path.removeSuffix("/")
+            val normalizedPath = httpUrl?.removeSuffix("/")
             return parseBody(body).filter {
-                it.path.removeSuffix("/") != normalizedPath
+                it.httpUrl?.removeSuffix("/") != normalizedPath
             }
         }
         return emptyList()
@@ -172,16 +202,19 @@ actual open class WebDav actual constructor(
             String.format(DIR, requestProps.toString() + "\n")
         }
         val url = httpUrl ?: return null
-        return webDavClient.newCallResponse {
+        return webDavClient.newCallConsume(0, {
             url(url)
             addHeader("Depth", depth.toString())
             // 添加RequestBody对象，可以只返回的属性。如果设为null，则会返回全部属性
             // 注意：尽量手动指定需要返回的属性。若返回全部属性，可能后由于Prop.java里没有该属性名，而崩溃。
             val requestBody = requestPropsStr.toRequestBody("text/plain".toMediaType())
             method("PROPFIND", requestBody)
-        }.apply {
-            checkResult(this)
-        }.body.text()
+        }) { response ->
+            response.use {
+                checkResult(it)
+                it.body.text()
+            }
+        }
     }
 
     /**
@@ -245,7 +278,9 @@ actual open class WebDav actual constructor(
                     size = size,
                     contentType = contentType,
                     resourceType = resourceType,
-                    lastModify = lastModify
+                    lastModify = lastModify,
+                    // 条目继承 WebDav 的请求方法: provider 必须一起带上, 否则用条目下载/上传会退回固定凭据
+                    authProvider = authProvider
                 )
                 list.add(webDavFile)
             } catch (e: MalformedURLException) {
@@ -339,8 +374,12 @@ actual open class WebDav actual constructor(
      */
     @Throws(WebDavException::class, CancellationException::class)
     actual suspend fun download(): ByteArray {
-        return downloadInputStream().use {
-            it.readBytes()
+        val url = httpUrl ?: throw WebDavException("WebDav下载出错\nurl为空")
+        return webDavClient.newCallConsume(0, { url(url) }) { response ->
+            response.use {
+                checkResult(it)
+                it.body.byteStream().readBytes()
+            }
         }
     }
 
@@ -460,7 +499,12 @@ actual open class WebDav actual constructor(
     }
 
     @Throws(IOException::class)
-    actual fun readRange(offset: Long, length: Int, fileSize: Long): ByteArray {
+    actual fun readRange(
+        offset: Long,
+        length: Int,
+        fileSize: Long,
+        onBytes: ((Long, Long, BufferedSource) -> Unit)?
+    ): ByteArray {
         if (length <= 0) return ByteArray(0)
         if (fileSize in 1..offset) return ByteArray(0)
 
@@ -484,7 +528,23 @@ actual open class WebDav actual constructor(
             if (!response.isSuccessful) {
                 throw IOException("HTTP request failed: ${response.code}")
             }
-            return response.body.bytes()
+            val body = response.body
+            if (onBytes == null) return body.bytes()
+            val total = body.contentLength()
+            val out = Buffer()
+            val buffer = ByteArray(RANGE_READ_BUFFER_SIZE)
+            var read = 0L
+            body.source().use { input ->
+                while (true) {
+                    val n = input.read(buffer)
+                    if (n < 0) break
+                    out.write(buffer, 0, n)
+                    read += n
+                    // 窥视源指向本次响应已读字节 (不消费), 调用方据此解析自身头部
+                    onBytes(read, total, out.peek())
+                }
+            }
+            return out.readByteArray()
         }
     }
 

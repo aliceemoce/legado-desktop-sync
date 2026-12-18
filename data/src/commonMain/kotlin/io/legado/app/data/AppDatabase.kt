@@ -6,7 +6,6 @@ import androidx.room3.ConstructedBy
 import androidx.room3.Database
 import androidx.room3.RoomDatabase
 import androidx.room3.RoomDatabaseConstructor
-import androidx.room3.TypeConverters
 import io.legado.app.data.dao.BookChapterDao
 import io.legado.app.data.dao.BookDao
 import io.legado.app.data.dao.BookGroupDao
@@ -50,11 +49,10 @@ import io.legado.app.data.entities.TxtTocRule
  *
  * - @Database 注解 + abstract DAO 属性 + companion 常量 在 commonMain (平台无关)
  * - appDb 单例 + dbCallback 留 app 端 (依赖 appCtx + AndroidSQLiteConnection + Locale.CHINESE + DefaultData)
- * - DatabaseMigrations (80..83 手写 Migration) 在 commonMain, 各端 actual 只提供 Migration 子类
- *   (官方 room3 的 migrate 是 suspend, 鸿蒙 CPF fork 不是)
+ * - DatabaseMigrations (80..83 手写 Migration) 统一在 commonMain 实现
  */
 @Database(
-    version = 89,
+    version = 90,
     exportSchema = true,
     entities = [Book::class, BookGroup::class, BookSource::class, BookChapter::class,
         ReplaceRule::class, SearchKeyword::class, Cookie::class,
@@ -70,16 +68,13 @@ import io.legado.app.data.entities.TxtTocRule
         AutoMigration(from = 86, to = 87),
         AutoMigration(from = 87, to = 88),
         AutoMigration(from = 88, to = 89),
+        AutoMigration(from = 89, to = 90, spec = Migration89To90::class),
     ]
 )
 // DATABASE 作用域注册 Book.Converters: iOS/ohos KSP 处理 BookChapter.ForeignKey 跨实体解析时,
 // 需在 Database 级可见 ReadConfig <-> String 转换链 (与 Book 实体上的 ENTITY 作用域双重注册,
 // 详见 Book.kt 顶部注释)。缺此注册会导致 iOS/ohos KSP 报 ReadConfig 类型链解析失败。
-// 鸿蒙 fork (alpha01 API) KSP 只认 TypeConverters 旧名, 与 ColumnTypeConverters 并存双注册。
 @ColumnTypeConverters(Book.Converters::class)
-// 旧名同步注册: 缺此注册时 fork KSP 看不到 DATABASE 作用域转换链, DAO 里以 ReadConfig 作
-// @Query 参数的 PATCH 方法 (如 updateReadConfig) 会报"参数类型无法转换为数据库列"
-@TypeConverters(Book.Converters::class)
 // 非 Android 平台 (iOS/desktop/鸿蒙) Room3 要求显式 @ConstructedBy 提供实例工厂
 @ConstructedBy(AppDatabaseConstructor::class)
 abstract class AppDatabase : RoomDatabase() {

@@ -110,11 +110,10 @@ object BookInfo {
             currentCoroutineContext().ensureActive()
             SourceDebugLoggers.log(bookSource.bookSourceUrl, "┌获取字数")
             try {
-                analyzeRule.getStringList(infoRule.wordCount)
-                    ?.joinToString(",") { wordCountFormat(it) }.let {
-                    book.wordCount = it
-                    SourceDebugLoggers.log(bookSource.bookSourceUrl, "└${it}")
-                }
+                val wordCount = analyzeRule.getStringList(infoRule.wordCount)
+                    ?.joinToString(",") { wordCountFormat(it) }
+                book.wordCount = wordCount
+                SourceDebugLoggers.log(bookSource.bookSourceUrl, "└${wordCount.orEmpty()}")
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
                 SourceDebugLoggers.log(bookSource.bookSourceUrl, "└${e.message}")

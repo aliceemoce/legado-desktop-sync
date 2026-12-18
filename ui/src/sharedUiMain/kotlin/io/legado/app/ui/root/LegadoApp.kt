@@ -42,10 +42,15 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.unit.dp
 import io.legado.app.constant.AppLog
 import io.legado.app.data.AppDbProviders
+import io.legado.app.data.entities.BookChapter
 import io.legado.app.data.entities.BookGroup
 import io.legado.app.data.entities.BookSource
 import io.legado.app.help.coroutine.IoDispatcher
 import io.legado.app.help.showSourceLogin
+import io.legado.app.help.ui.OpenVideoPlayerProvider
+import io.legado.app.help.ui.OpenVideoPlayerProviders
+import io.legado.app.help.compat.CompatModule
+import io.legado.app.help.compat.CompatPackServices
 import io.legado.app.model.ActiveReadBookRegistry
 import io.legado.app.model.AudioPlayShared
 import io.legado.app.model.CheckSourceShared
@@ -71,11 +76,14 @@ import io.legado.app.ui.book.read.ReadBookEvents
 import io.legado.app.ui.book.read.ReadConfigChange
 import io.legado.app.ui.book.read.readerAutoPageActive
 import io.legado.app.ui.book.read.readerMenuLayoutVisible
+import io.legado.app.ui.book.video.VideoPlayScreenModel
+import io.legado.app.ui.book.video.VideoPlayPlatformProviders
 import io.legado.app.ui.bookshelf.CoverSlotRatio
 import io.legado.app.ui.bookshelf.LocalBookCoverSlot
 import io.legado.app.ui.bookshelf.toCoverBook
 import io.legado.app.ui.browser.WebViewSheetContent
 import io.legado.app.ui.compose.component.AlertButton
+import io.legado.app.ui.compose.component.AppAlertDialog
 import io.legado.app.ui.compose.component.AppBottomSheetDialog
 import io.legado.app.ui.compose.component.AppSelectorDialog
 import io.legado.app.ui.compose.component.AppSheetSurface
@@ -104,12 +112,20 @@ import io.legado.app.ui.widget.dialog.PhotoViewOverlayDialog
 import io.legado.app.ui.widget.dialog.decodePhotoOverlayPayload
 import io.legado.app.ui.widget.dialog.photoOverlayTextColor
 import io.legado.app.ui.widget.keyboard.KeyboardAssistsConfigOverlayContent
+import io.legado.app.utils.ignoreError
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import legado.ui.generated.resources.Res
 import legado.ui.generated.resources.loading
 import legado.ui.generated.resources.check_source_config
+import legado.ui.generated.resources.compat_pack_install_request_message
+import legado.ui.generated.resources.compat_pack_install_request_title
+import legado.ui.generated.resources.compat_pack_restart_required
+import legado.ui.generated.resources.confirm
+import legado.ui.generated.resources.cancel
+import legado.ui.generated.resources.retry
 import legado.ui.generated.resources.search_book_key
 import org.jetbrains.compose.resources.stringResource
 
@@ -133,8 +149,53 @@ fun LegadoApp(
         LocalScreenModelStore provides screenModelStore,
         LocalPlatformCapabilities provides capabilities,
     ) {
-        // 暴露 navigator 给非 Composable 代码 (Dialog/Fragment/Activity)
-        SideEffect { AppNavigatorProviders.register(navigator) }
+        // 导航调度宿主: 后台线程经 dispatch 投来的导航动作在界面主线程 scope 执行,
+        // 组合销毁即注销 (按实例比对, 旧宿主不清新宿主)。
+        val dispatchScope = rememberCoroutineScope()
+        val navigatorHost = remember(navigator, dispatchScope) {
+            AppNavigatorProviders.Host(navigator, dispatchScope)
+        }
+        SideEffect { AppNavigatorProviders.registerHost(navigatorHost) }
+        DisposableEffect(navigatorHost) {
+            onDispose { AppNavigatorProviders.unregisterHost(navigatorHost) }
+        }
+        // openVideoPlayer 窄 SPI: data 层解析直链后回调, 推现有视频播放页路由。
+        // 桌面 (无系统小窗参与面的平台) 在创建路由前把 isFloat 归一为 false。
+        // 栈顶已是同一 Direct target (全字段含 title/headers/mime) 的视频页时复用该页,
+        // 是否小窗用模型请求表达 (true 重新武装 / false 取消未执行意图), 不靠叠新页。
+        val openVideoPlayerProvider = remember(navigatorHost, screenModelStore) {
+            OpenVideoPlayerProvider { target, isFloat ->
+                val wantFloat =
+                    isFloat && (VideoPlayPlatformProviders.getOrNull()?.participatesInPictureInPicture == true)
+                AppNavigatorProviders.dispatchOn(navigatorHost) {
+                    val topEntry = backStack.value.lastOrNull()
+                    val topVideoPlay = topEntry?.route as? AppRoute.VideoPlay
+                    if (topEntry != null && topVideoPlay != null && topVideoPlay.playTarget == target) {
+                        val model =
+                            screenModelStore.getOrCreateTyped(topEntry) { VideoPlayScreenModel() }
+                        if (wantFloat) model.armAutoPictureInPicture(target)
+                        else model.cancelAutoPictureInPicture()
+                    } else {
+                        // 视频页是单页路由: push 可能命中栈中已存在的视频页 (不在栈顶也复用)。
+                        // 意图必须落在该现存模型上, 不能只靠 Route 首次组合时的 isFloat 才生效。
+                        val existedIds = backStack.value.mapTo(mutableSetOf()) { it.id }
+                        val entryId = push(AppRoute.VideoPlay(target = target, isFloat = wantFloat))
+                        val reusedEntry = backStack.value.lastOrNull()
+                            ?.takeIf { entry -> entry.id == entryId && entry.id in existedIds }
+                        if (reusedEntry != null) {
+                            val model =
+                                screenModelStore.getOrCreateTyped(reusedEntry) { VideoPlayScreenModel() }
+                            if (wantFloat) model.armAutoPictureInPicture(target)
+                            else model.cancelAutoPictureInPicture()
+                        }
+                    }
+                }
+            }
+        }
+        DisposableEffect(openVideoPlayerProvider) {
+            OpenVideoPlayerProviders.register(openVideoPlayerProvider)
+            onDispose { OpenVideoPlayerProviders.unregister(openVideoPlayerProvider) }
+        }
 
         val entries by navigator.backStack.collectAsState()
         // 大图共享元素状态 (整个应用一份): 源封面与全屏查看器按它推导各自的 visible
@@ -254,7 +315,7 @@ fun LegadoApp(
         // 阅读页隐藏状态栏/导航栏开关在对话框里切换后重应用系统栏策略 (原版 SharedPreference
         // 监听 → upSystemUiVisibility); 用 rememberUpdatedState 取最新路由
         val currentRouteState = rememberUpdatedState(currentRoute)
-        val applyCurrentPolicy = {
+        fun applyCurrentPolicy() {
             val route = currentRouteState.value
             val policy = if (route is AppRoute.Reader) {
                 WindowPolicies.Reader.copy(
@@ -270,9 +331,14 @@ fun LegadoApp(
             } else {
                 route?.let { WindowPolicies.forRoute(it) } ?: WindowPolicies.Default
             }
-            runCatching { applyWindowPolicy(policy) }
-                .onSuccess { appliedPolicy = policy }
-                .onFailure { AppLog.put("应用窗口策略失败", it) }
+            try {
+                applyWindowPolicy(policy)
+                appliedPolicy = policy
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                AppLog.put("应用窗口策略失败", e)
+            }
         }
         LaunchedEffect(Unit) {
             ReadBookEvents.configChange.collect { changes ->
@@ -326,7 +392,7 @@ fun LegadoApp(
         val rootFocusRequester = remember { FocusRequester() }
         val focusManager = LocalFocusManager.current
         var rootFocusOwner by remember { mutableStateOf("none") } // none|root|descendant
-        LaunchedEffect(Unit) { runCatching { rootFocusRequester.requestFocus() } }
+        LaunchedEffect(Unit) { ignoreError { rootFocusRequester.requestFocus() } }
         CompositionLocalProvider(
             LocalPhotoSharedState provides photoShared,
             LocalSharedTransitionEnabled provides sharedTransitionEnabled,
@@ -352,7 +418,7 @@ fun LegadoApp(
                         rootFocusOwner == "root" -> "descendant"
                         rootFocusOwner == "descendant" -> {
                             // 后代焦点被清 (ActiveParent→Inactive): 收回根焦点保 ESC 可用
-                            runCatching { rootFocusRequester.requestFocus() }
+                            ignoreError { rootFocusRequester.requestFocus() }
                             "root"
                         }
 
@@ -376,24 +442,32 @@ fun LegadoApp(
             // 无进度的完成 (Android 按键/硬件返回、旧式返回手势) 走 onBackClick 直接返回; 页面栈现取现读
             // (返回链是否真的出栈由状态机与它比对), 不用组合期的快照。
             val backGestureScope = rememberCoroutineScope()
+            val predictiveBackPreviewSuppressed by navigator.predictiveBackPreviewSuppressed.collectAsState()
             PlatformPredictiveBackHandler(
                 enabled = entries.size > 1 || capabilities.supportsSystemBack,
                 onGesture = { gesture ->
-                    routeTransition.driveInteractiveBack(
-                        gesture = gesture,
-                        entries = { navigator.backStack.value },
-                        scope = backGestureScope,
-                        cancelDurationMillis = transitionSampler.popDurationMillis,
-                        cancelEasing = effectiveSpec.popEasing.toComposeEasing(),
-                        onComplete = { if (!performBack(navigator)) capabilities.onBackUnconsumed() },
-                    )
+                    if (predictiveBackPreviewSuppressed) {
+                        // 栈顶页在当前深度内自行返回: 手势只消费进度, 不预览整页出栈
+                        consumeInteractiveBackWithoutPreview(gesture) {
+                            if (!performBack(navigator)) capabilities.onBackUnconsumed()
+                        }
+                    } else {
+                        routeTransition.driveInteractiveBack(
+                            gesture = gesture,
+                            entries = { navigator.backStack.value },
+                            scope = backGestureScope,
+                            cancelDurationMillis = transitionSampler.popDurationMillis,
+                            cancelEasing = effectiveSpec.popEasing.toComposeEasing(),
+                            onComplete = { if (!performBack(navigator)) capabilities.onBackUnconsumed() },
+                        )
+                    }
                 },
                 onBackClick = { if (!performBack(navigator)) capabilities.onBackUnconsumed() },
             )
             // 栈内页面保持在同一 Composition 中，返回时直接复用 remember/Effect/协程和节点树。
             // 非顶层页面移出可见区域，出栈后才真正离开 Composition 并释放资源。
             val saveableStateHolder = rememberSaveableStateHolder()
-            var retainedEntryIds by remember { mutableStateOf(entries.mapTo(mutableSetOf()) { it.id }) }
+            var retainedEntryIds by remember { mutableStateOf(entries.mapTo(mutableSetOf()) { it.id }.toSet()) }
             // 动画驱动 + 动画结束后的清理: 出栈页的 ScreenModel/SaveableState 要撑到动画
             // 播完, 提前 retain/removeState 会让返回动画中的页面重建 ViewModel 重载数据
             LaunchedEffect(entries) {
@@ -620,6 +694,111 @@ fun LegadoApp(
                 handleLaunchRequest(request, navigator, capabilities)
             }
         }
+        CompatPackRequestHost()
+        CatVodDialogHost()
+    }
+}
+
+@Composable
+private fun CompatPackRequestHost() {
+    val service = CompatPackServices.getOrNull() ?: return
+    val requested by service.requested.collectAsState()
+    val packs by service.packs.collectAsState()
+    val scope = rememberCoroutineScope()
+    var installedModule by remember { mutableStateOf<CompatModule?>(null) }
+    var activeInstall by remember { mutableStateOf<CompatModule?>(null) }
+    var installError by remember { mutableStateOf<Pair<CompatModule, String>?>(null) }
+    val confirmText = stringResource(Res.string.confirm)
+    val cancelText = stringResource(Res.string.cancel)
+    val retryText = stringResource(Res.string.retry)
+
+    fun canStart(module: CompatModule): Boolean =
+        activeInstall != module && packs.firstOrNull { it.module == module }?.downloading != true
+
+    fun canStartNow(module: CompatModule): Boolean =
+        activeInstall != module &&
+            service.packs.value.firstOrNull { it.module == module }?.downloading != true
+
+    fun startInstall(module: CompatModule) {
+        if (!canStartNow(module)) return
+        activeInstall = module
+        installError = null
+        installedModule = null
+        scope.launch {
+            try {
+                service.install(module)
+                val installed = service.packs.value.first { it.module == module }
+                val errorMessage = installed.error
+                if (errorMessage != null) installError = module to errorMessage
+                else if (installed.restartRequired) installedModule = module
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                installError = module to (error.message ?: error.toString())
+            } finally {
+                if (activeInstall == module) activeInstall = null
+            }
+        }
+    }
+
+    if (requested != null) {
+        val module = requested!!
+        val pendingRestart = packs.firstOrNull { it.module == module }
+            ?.let { it.installed && it.restartRequired } == true
+        AppAlertDialog(
+            onDismissRequest = { service.dismissRequest() },
+            title = if (pendingRestart) module.title else stringResource(Res.string.compat_pack_install_request_title),
+            message = if (pendingRestart) {
+                stringResource(Res.string.compat_pack_restart_required)
+            } else {
+                stringResource(
+                    Res.string.compat_pack_install_request_message,
+                    module.title,
+                )
+            },
+            okButton = AlertButton(
+                text = confirmText,
+                enabled = pendingRestart || canStart(module),
+                dismissOnClick = false,
+                onClick = {
+                    if (pendingRestart) {
+                        service.dismissRequest()
+                    } else if (canStartNow(module)) {
+                        service.dismissRequest()
+                        startInstall(module)
+                    }
+                },
+            ),
+            cancelButton = AlertButton(
+                text = cancelText,
+                dismissOnClick = false,
+                onClick = { service.dismissRequest() },
+            ),
+        )
+    } else if (installedModule != null) {
+        AppAlertDialog(
+            onDismissRequest = { installedModule = null },
+            title = installedModule!!.title,
+            message = stringResource(Res.string.compat_pack_restart_required),
+            okButton = AlertButton(text = confirmText) { installedModule = null },
+        )
+    } else {
+        installError?.let { (module, message) ->
+            AppAlertDialog(
+                onDismissRequest = { installError = null },
+                title = module.title,
+                message = message,
+                okButton = AlertButton(
+                    text = retryText,
+                    enabled = canStart(module),
+                    dismissOnClick = false,
+                    onClick = {
+                        if (canStartNow(module)) startInstall(module)
+                    },
+                ),
+                cancelButton = AlertButton(text = cancelText) { installError = null },
+            )
+        }
     }
 }
 
@@ -810,7 +989,7 @@ private suspend fun handleLaunchRequest(
             // 直接朗读: 朗读快捷方式 (iOS 主屏快捷项 / 鸿蒙桌面快捷方式 → route:read_aloud)
             // → 原版 ShortCuts 的 readAloud 快捷方式 (AssociationActivity 读 action extra →
             // MediaButtonReceiver.readAloud(appCtx, false)): 朗读/有声书在跑就暂停继续, 阅读页在
-            // 就交页面切换, 都没有才从最近阅读的书无头准备正文并起朗读 (不打开阅读页)
+            // 就交页面切换, 都没有才按"最近媒体播放"记录无头起播 (朗读或有声书, 不打开阅读页)
             "read_aloud" -> HeadlessReadAloud.startFromShortcut()
 
             // 音频通知点击 → 打开当前播放书籍的音频界面 (对齐 origin activityPendingIntent<AudioPlayActivity>:
@@ -823,6 +1002,14 @@ private suspend fun handleLaunchRequest(
                             book = book.toRouteRef(),
                             chapterIndex = AudioPlayShared.durChapterIndex,
                             chapterPos = AudioPlayShared.durChapterPos,
+                        )
+                    )
+                } else if (AudioPlayShared.directUrl != null) {
+                    // 外部直投音频正在播: 通知点击回到直投页 (无书可解析)
+                    navigator.push(
+                        AppRoute.AudioDirect(
+                            url = AudioPlayShared.directUrl!!,
+                            title = AudioPlayShared.directTitle,
                         )
                     )
                 } else if (request.bookUrl != null) {
@@ -1007,19 +1194,23 @@ private fun PhotoOverlayDialogContent(overlay: AppOverlay.Dialog, navigator: App
             )
         }
     }
-    val readBook = ActiveReadBookRegistry.current
+    val readBook by ActiveReadBookRegistry.currentFlow.collectAsState()
+    val currentBook by readBook?.book?.collectAsState()
+        ?: remember(readBook) { mutableStateOf(readBook?.bookValue) }
+    val chapterList by readBook?.chapterList?.collectAsState()
+        ?: remember(readBook) { mutableStateOf<List<BookChapter>>(emptyList()) }
     // 带书源身份时 book 实体不随 payload 传递：若当前阅读书与 sourceOrigin 同源，复用其
     // 实体（章节磁盘缓存 BookImageStorage 优先链路需要 book 定位缓存目录；不同源/无阅读书
     // 时传 null——列表封面链路 Coil fetcher 亦只传 origin 无 book，缓存查不到自然回退网络）
     val book = overlay.sourceOrigin?.let { origin ->
-        readBook?.book?.value?.takeIf { it.origin == origin }
-    } ?: readBook?.book?.value
+        currentBook?.takeIf { it.origin == origin }
+    } ?: currentBook
     // 章节缓存优先链路需要 BookChapter 标识（网络书已读过的图按 book+url 落盘,
     // chapter 参与 BookImageStorage 接口签名）：调用方显式传章节索引时从当前阅读目录取章;
     // 未知（-1，旧 payload/非阅读页调用）回退当前阅读章索引
-    val chapter = readBook?.chapterList?.value?.getOrNull(
-        if (chapterIndex >= 0) chapterIndex else readBook.durChapterIndexValue
-    )
+    val chapter = readBook?.let {
+        chapterList.getOrNull(if (chapterIndex >= 0) chapterIndex else it.durChapterIndexValue)
+    }
     val bookSource = (sourceState as? PhotoSourceState.Resolved)?.source
     // 书源查询中/就绪共用同一个对话框实例: 占位与图片内容在 Dialog 内部切换, 不重建
     // 窗口 (AppDialog 进入动画只播一次, 修复查询完成后对话框二次闪烁)

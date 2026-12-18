@@ -151,6 +151,8 @@
     <string name="download_count">Descargando %1$d/%2$d</string>
     <string name="import_select_book">Importar libro(s) seleccionado(s)</string>
     <string name="threads_num_title">Número de tareas en simultáneo</string>
+    <string name="default_concurrent_rate">Tasa de concurrencia predeterminada</string>
+    <string name="default_concurrent_rate_s">Tasa de concurrencia usada cuando la fuente no define una</string>
     <string name="change_icon">Cambiar ícono</string>
     <string name="remove_from_bookshelf">Quitar</string>
     <string name="start_read">Iniciar lectura</string>
@@ -162,7 +164,6 @@
     <string name="bookshelf_px_0">Lista de recientes</string>
     <string name="bookshelf_px_1">Fecha de actualización</string>
     <string name="bookshelf_px_2">Título del libro</string>
-    <string name="bookshelf_px_3">Ordenar manualmente</string>
     <string name="searchHistory">Historial de búsqueda</string>
     <string name="clear">Limpiar</string>
     <string name="showLine">Divisor de pantalla</string>
@@ -195,6 +196,7 @@
     <string name="paragraph_size">Espacio entre párrafos</string>
     <string name="to_top">Encima</string>
     <string name="selection_to_top">Selection To Top</string>
+    <string name="selection_unpin">Desanclar seleccionados</string>
     <string name="to_bottom">Debajo</string>
     <string name="selection_to_bottom">Selection To Bottom</string>
     <string name="threads_num">Líneas actuales %s</string>
@@ -307,6 +309,7 @@
     <string name="to">Para</string>
     <string name="use_regex">Usando Regex</string>
     <string name="text_indent">Sangría</string>
+    <string name="text_indent_level">Sangría %1$d</string>
     <string name="indent_0">Ninguno</string>
     <string name="indent_1">Sangría con 1 carácter</string>
     <string name="indent_2">Sangría con 2 carácter</string>
@@ -423,8 +426,6 @@
     <string name="btn_default_s">Default</string>
     <string name="main_menu">Main menu</string>
     <string name="toc_updateing">Updating Chapters</string>
-    <string name="media_button_on_exit_title">Headset buttons are always available</string>
-    <string name="media_button_on_exit_summary">Headset buttons are available even exit the app.</string>
     <string name="contributors">Contributors</string>
     <string name="license">License</string>
     <string name="other">Other</string>
@@ -466,7 +467,7 @@
     <string name="error">Error</string>
     <string name="language">Idioma</string>
     <string name="read_record">Leer historial</string>
-    <string name="thread_count">Recuento de subprocesos</string>
+    <string name="thread_count">Subprocesos y tasa de concurrencia</string>
     <string name="all_read_time">Tiempo total de lectura</string>
     <string name="import_str">Importar</string>
     <string name="export_str">Exportar</string>
@@ -546,6 +547,8 @@
     <string name="background_image_blurring">Background image blurring</string>
     <string name="need_login">需登录</string>
     <string name="pref_cronet_summary">使用Cronet网络组件</string>
+    <string name="auto_pip_title">PiP automático</string>
+    <string name="auto_pip_summary">Vuelve a la pantalla de inicio mientras se reproduce un video para entrar automáticamente en PiP</string>
     <string name="upload_url">创建分享链接</string>
     <string name="download_url_rule">downloadUrlRule(downloadUrls)</string>
     <string name="sort_by_respondTime">Ordenar por tiempo de respuesta</string>
@@ -641,8 +644,6 @@
     <string name="upload_book_success">Upload Success</string>
     <string name="upload_to_remote">Upload</string>
     <string name="add_remote_book">RemoteBook</string>
-    <string name="bitmap_cache_size_summary">Current cache max size %s MB</string>
-    <string name="bitmap_cache_size">bitmap cache size</string>
     <string name="error_decode_bitmap">Fail to decode bitmap</string>
     <string name="error_image_url_empty">Image url is empty, check replacement rules</string>
     <string name="variable_comment">变量说明(variableComment)</string>
@@ -716,11 +717,9 @@
     <string name="unsupport_archivefile_entry">Cannot find supported files in archive</string>
     <string name="no_books_dir">没有设置书籍保存位置!</string>
     <string name="no_book_found_bookshelf">No book found in bookshelf, import again ?</string>
-    <string name="archive_not_found">Can not find archive selected, continue to download ?</string>
     <string name="agree">同意</string>
     <string name="refuse">拒绝</string>
     <string name="create_folder">创建文件夹</string>
-    <string name="allow_drop_down_refresh">允许下拉刷新</string>
     <string name="text_underline">文字下划线</string>
     <string name="select_new_source">选中新增源</string>
     <string name="select_update_source">选中更新源</string>
@@ -780,7 +779,6 @@
     <string name="default_version">当前</string>
     <string name="official_version">正式版</string>
     <string name="beta_release_version">测试版</string>
-    <string name="beta_releaseA_version">共存版</string>
     <string name="stream_read_aloud_audio">流式播放音频</string>
     <string name="stream_read_aloud_audio_summary">即边下边播，网络不好时播放会断断续续，仅TTS源有效</string>
     <string name="pause_read_aloud_while_phone_calls_title">来电期间暂停朗读</string>
@@ -984,6 +982,17 @@
     <string name="tvbox_searchable">Buscable</string>
     <string name="tvbox_filterable">Filtrable</string>
     <string name="tvbox_jars">Jars Spider</string>
+    <string name="compat_pack_section">Paquetes de compatibilidad</string>
+    <string name="compat_pack_install">Instalar</string>
+    <string name="compat_pack_update">Actualizar</string>
+    <string name="compat_pack_uninstall">Desinstalar</string>
+    <string name="compat_pack_installed">Instalado</string>
+    <string name="compat_pack_downloading">Descargando…</string>
+    <string name="compat_pack_download_progress">%1$d / %2$d bytes</string>
+    <string name="compat_pack_restart_required">Disponible tras reiniciar</string>
+    <string name="compat_pack_install_request_title">Falta el entorno de ejecución</string>
+    <string name="compat_pack_install_request_message">Se necesita el entorno %1$s y no está instalado. ¿Instalarlo ahora? Reinicia la aplicación para usarlo; la acción actual no se repetirá automáticamente.</string>
+    <string name="compat_pack_remove_confirm">¿Quitar %1$s? Reinicia la aplicación para aplicar el cambio.</string>
     <string name="tvbox_jar_idle">Sin descargar</string>
     <string name="tvbox_jar_loading">Cargando...</string>
     <string name="tvbox_jar_ready">Listo</string>

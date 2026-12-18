@@ -59,6 +59,9 @@ internal object Wv2 {
     const val WV_ADD_WEB_RESOURCE_REQUESTED = 55
     const val WV_ADD_WEB_RESOURCE_REQUESTED_FILTER = 57
 
+    /** ICoreWebView2::add_WindowCloseRequested (IDL 第 57 项, 首槽 3 → 59)。 */
+    const val WV_ADD_WINDOW_CLOSE_REQUESTED = 59
+
     // ICoreWebView2_2 (接在 ICoreWebView2 的 58 项之后, 首槽 61)
     const val WV2_GET_COOKIE_MANAGER = 66
 
@@ -104,6 +107,8 @@ internal object Wv2 {
     const val COOKIE_MGR_CREATE_COOKIE = 3
     const val COOKIE_MGR_GET_COOKIES = 5
     const val COOKIE_MGR_ADD_OR_UPDATE_COOKIE = 6
+    const val COOKIE_MGR_DELETE_COOKIES = 8
+    const val WV_STOP = 43
 
     // ICoreWebView2CookieList
     const val COOKIE_LIST_GET_COUNT = 3
@@ -121,7 +126,9 @@ internal object Wv2 {
     // ICoreWebView2NavigationCompletedEventArgs
     const val NAV_COMPLETED_GET_IS_SUCCESS = 3
 
-    // ICoreWebView2WebResourceRequestedEventArgs / WebResourceRequest
+    // ICoreWebView2WebResourceRequestedEventArgs
+    // IDL 声明顺序 (官方 WebView2.idl 亲读): Request(3) / Response get(4) / Response put(5) /
+    // GetDeferral(6)
     const val RES_ARGS_GET_REQUEST = 3
 
     /** ICoreWebView2WebResourceRequestedEventArgs::put_Response (命中即返回空响应吞掉请求)。 */
@@ -150,6 +157,12 @@ internal object Wv2 {
     /** MoveNext(BOOL* hasNext)。 */
     const val HEADERS_ITER_MOVE_NEXT = 5
 
-    /** COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL */
+    /** COREWEBVIEW2_WEB_RESOURCE_CONTEXT (官方 WebView2.idl 枚举声明顺序): ALL=0, 第 2 项起
+     * 依次 DOCUMENT=1 / STYLESHEET=2 / IMAGE=3 / MEDIA=4 / FONT=5 / SCRIPT=6 /
+     * XML_HTTP_REQUEST=7 / FETCH=8 / TEXT_TRACK=9 / EVENT_SOURCE=10 / WEBSOCKET=11 /
+     * MANIFEST=12 / SIGNED_EXCHANGE=13 / PING=14 / CSP_VIOLATION_REPORT=15 / OTHER=16。 */
     const val RESOURCE_CONTEXT_ALL = 0
+
+    /** COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT (文档资源; RSS 正文承载只应答文档请求)。 */
+    const val RESOURCE_CONTEXT_DOCUMENT = 1
 }

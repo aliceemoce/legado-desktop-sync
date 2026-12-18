@@ -65,7 +65,6 @@ import legado.ui.generated.resources.group_manage
 import legado.ui.generated.resources.home_add_section
 import legado.ui.generated.resources.home_manage_for_tab
 import legado.ui.generated.resources.home_tab_add
-import legado.ui.generated.resources.home_tab_manage
 import legado.ui.generated.resources.lookup_word
 import legado.ui.generated.resources.manga_color_filter
 import legado.ui.generated.resources.manga_footer_config
@@ -252,7 +251,7 @@ internal suspend fun buildDialogEntries(
         DialogPreviewEntry.Inline(DialogPreviewGroup.DIALOG, "dialog_home_tab_edit", titleOf(Res.string.home_tab_add), "HomeTabEditDialog") { onDismiss ->
             HomeTabEditDialog(onDismiss = onDismiss)
         },
-        DialogPreviewEntry.Inline(DialogPreviewGroup.DIALOG, "dialog_home_tab_manage", titleOf(Res.string.home_tab_manage), "HomeTabManageDialog") { onDismiss ->
+        DialogPreviewEntry.Inline(DialogPreviewGroup.DIALOG, "dialog_home_tab_manage", titleOf(Res.string.group_manage), "HomeTabManageDialog") { onDismiss ->
             HomeTabManageDialog(onDismiss = onDismiss)
         },
         DialogPreviewEntry.Inline(DialogPreviewGroup.DIALOG, "dialog_dict", titleOf(Res.string.lookup_word), "DictDialogHost") { onDismiss ->
@@ -294,7 +293,7 @@ internal suspend fun buildDialogEntries(
                 TocDialogHost(
                     book = tocBook,
                     navigator = navigator,
-                    onOpenChapter = { _, _ -> onDismiss() },
+                    onOpenChapter = { _, _, _, _ -> onDismiss() },
                     onDismiss = onDismiss,
                 )
             }
@@ -400,13 +399,14 @@ private fun SourcePickerPreview(onDismiss: () -> Unit) {
 @Composable
 private fun SpeakEnginePreview(onDismiss: () -> Unit) {
     var engines by remember { mutableStateOf<List<HttpTTS>>(emptyList()) }
+    var selectedEngineUrl by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(Unit) {
         engines = previewRead("朗读引擎样本") { AppDbProviders.get().httpTTSDao.all() }.orEmpty()
     }
     SpeakEngineDialog(
         engines = engines,
-        selectedEngineUrl = null,
-        onSelectEngine = {},
+        selectedEngineUrl = selectedEngineUrl,
+        onSelectEngine = { selectedEngineUrl = it },
         onEditEngines = {},
         onDeleteEngine = {},
         onLogin = {},

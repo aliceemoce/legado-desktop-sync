@@ -47,7 +47,6 @@ import io.legado.app.ui.root.AppOverlay
 import io.legado.app.ui.root.BookRef
 import io.legado.app.ui.root.DefaultDialogTransitionSpec
 import io.legado.app.ui.root.DialogTransitionSpec
-import io.legado.app.ui.root.ImportConfirmAction
 import io.legado.app.ui.root.ImportStageHost
 import io.legado.app.ui.root.confirmUnknownFile
 import io.legado.app.ui.root.PickedFile
@@ -87,7 +86,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import platform.Foundation.NSBundle
 import platform.Foundation.NSDate
+import platform.Foundation.NSProcessInfo
 import platform.Foundation.NSURL
+import platform.AVKit.AVPictureInPictureController
 import platform.Foundation.dateWithTimeIntervalSince1970
 import platform.UIKit.UIAlertAction
 import platform.UIKit.UIAlertActionStyleCancel
@@ -199,6 +200,13 @@ object IosPlatformCapabilities : NativePlatformCapabilities {
         }
     }
 
+    override fun onTtsEngineChanged() {
+        if (IosReadAloudHost.isRun) {
+            // 正在播放则重载；暂停时记录重建位置，继续朗读才启用新配置。
+            IosReadAloudHost.play(play = !IosReadAloudHost.isPause)
+        }
+    }
+
     // iOS 的返回是应用层边缘手势 (平台返回通道实现见 PlatformBackHandler.ios.kt), 只作用于页面栈,
     // 根页与全屏播放器内部覆盖不到 → 页面内的子状态仍需自带可见退出口, 故按无系统返回通道处理。
     override val supportsSystemBack: Boolean get() = false
@@ -247,9 +255,10 @@ object IosPlatformCapabilities : NativePlatformCapabilities {
     /**
      * 依次试 [urls], 任一被系统接受即止; 全不接受时调 [onAllFailed]。
      *
-     * `openURL` 的 completionHandler 回调线程不保证是主线程, 故后续动作统一回主线程。
+     * `openURL` 的 completionHandler 按系统文档在主线程回调; 仍保留既有的显式主队列派发,
+     * 不以回调线程为前提。
      *
-     * 纯机制函数, 不含任何未公开 scheme —— 上架前只需处理 [CRASH_DEEP_LINKS]。
+     * 纯机制函数, 不含任何未公开 scheme —— 上架前需处理 [CRASH_DEEP_LINKS] 与 [TTS_DEEP_LINKS]。
      */
     private fun tryDeepLink(urls: List<String>, onAllFailed: () -> Unit) {
         fun attempt(index: Int) {
@@ -296,6 +305,32 @@ object IosPlatformCapabilities : NativePlatformCapabilities {
         }
     }
 
+    /**
+     * 尝试打开系统朗读设置。
+     *
+     * 依次试 [TTS_DEEP_LINKS]; 系统全部拒绝时只 toast 提示, 不弹说明框或确认框。
+     * 回调 accepted 仅表示系统接受并打开了 URL, 不代表已落到目标子页。
+     */
+    override fun openTtsSettings() {
+        tryDeepLink(TTS_DEEP_LINKS) {
+            Toasters.get().toast(syncGetString("cannot_open_system_tts_settings"))
+        }
+    }
+
+    /**
+     * 尝试打开系统朗读设置的深链 (按层级从深到浅逐个试)。
+     *
+     * 均为未公开 scheme (`App-prefs:`), 上架前必须移除 (去掉深链后入口走失败 toast);
+     * `UIApplication.openSettingsURLString` 只能打开本应用设置, 不是系统朗读设置的
+     * 等价替代; 打开回调只表示系统接受 URL, 不保证落到目标子页。
+     */
+    private val TTS_DEEP_LINKS = listOf(
+        // 辅助功能 → 朗读内容 (目标页)
+        "App-prefs:root=ACCESSIBILITY&path=SPEECH_TITLE",
+        // 退一级: 辅助功能
+        "App-prefs:root=ACCESSIBILITY",
+    )
+
     private val appDb get() = AppDbProviders.get()
     private val prefs get() = PreferenceProviders.get()
 
@@ -340,6 +375,16 @@ object IosPlatformCapabilities : NativePlatformCapabilities {
     // .setAudioFocus → applyAudioSession), 所以"忽略音频焦点"开关在本端真实生效
     override val audioFocusSupported: Boolean get() = true
 
+    // 跨应用歌词只在系统画中画里成立 (iOS 公开 API 没有 Android 悬浮窗/鸿蒙歌词组件
+    // 的等价物)。PiP 控制器本身要求系统支持, 不支持就不显示入口, 不做自绘悬浮降级。
+    override val audioLyricOverlaySupported: Boolean
+        get() = AVPictureInPictureController.isPictureInPictureSupported()
+    override fun hasAudioLyricOverlayPermission(): Boolean = true
+
+    // 画中画窗口尺寸由系统按视频比例决定, 不能任意调宽; 字号/颜色/背景控件与次行开关仍可用
+    override val audioLyricOverlayWidthSupported: Boolean get() = false
+    override val audioLyricOverlayStyleInAppMenu: Boolean get() = true
+
     override fun shareText(text: String) {
         presentShareSheet(listOf(text))
     }
@@ -375,19 +420,26 @@ object IosPlatformCapabilities : NativePlatformCapabilities {
     }
 
     // 完整分发链 (压缩包/JSON 一键导入/书籍文件/未知文件确认) 见 FileAssociationDispatch, 四端共用。
-    // 外部打开的文件在沙盒外: 授权已由投递口 ingestIosSecurityScopedFile 以 bookmark 登记进授权表,
-    // 分发全程在同一个读协调内 (JSON 正文读取与解包同样受协调), 协调器给出的地址就是后续读取的地址;
-    // 任务投主窗口队列随窗口存亡, 不挂平台单例 scope
+    // 外部打开的文件在沙盒外: 授权已由投递口 ingestIosSecurityScopedFile 以 bookmark 登记进授权表;
+    // 分发用稳定路径, 只有拟读原文件内容/解压时经单次读协调取可读路径 (读完即退出),
+    // 书籍导入走 accessor 叶子自己的协调, 不与外层嵌套; 任务投主窗口队列随窗口存亡, 不挂平台单例 scope
     override fun openImportFile(filePath: String) {
         // 外部投递的地址可能是 file:// URL (含百分号编码), 先归一成 POSIX 路径再取授权
         val path = filePath.toLocalFilePath()
         offerAssociationFile { stages ->
             withContext(Dispatchers.IO) {
                 try {
-                    // 未知文件确认在协调块外等待: 先只判定类型, 用户回答后再重新取得有效地址
-                    val unknown = IosSecurityScopedStorage.withAccessAsync(path, DirUsage.BookTree) {
-                        FileAssociationDispatch.isUnknownFile(it)
-                    }
+                    // 未知文件确认在协调块外等待: 先只判定类型 (嗅探只在单次读协调内), 用户回答后再分发
+                    val unknown = FileAssociationDispatch.isUnknownFile(
+                        path,
+                        withReadPath = { targetPath, block ->
+                            IosSecurityScopedStorage.withAccessAsync(
+                                targetPath, DirUsage.BookTree,
+                            ) { readPath ->
+                                block(readPath)
+                            }
+                        },
+                    )
                     val unknownName = path.substringAfterLast('/')
                         .substringAfterLast('\\')
                     // 未知文件确认在授权协调块外: 阶段挂起等用户真回执,
@@ -400,10 +452,19 @@ object IosPlatformCapabilities : NativePlatformCapabilities {
                     ) {
                         return@withContext
                     }
-                    IosSecurityScopedStorage.withAccessAsync(path, DirUsage.BookTree) { scopedPath ->
-                        // 未知文件已在协调外确认; 块内不再等用户, 按真实内容重新分发
-                        FileAssociationDispatch.dispatch(scopedPath, onUnknownFile = { true })
-                    }
+                    // 分发用稳定 path (不得把协调临时地址交给 importLocalFile 或播放路由);
+                    // 仅原始文件读取 (JSON 探测/正文、压缩包解压) 经 withReadPath 单次协调
+                    FileAssociationDispatch.dispatch(
+                        path,
+                        onUnknownFile = { true },
+                        withReadPath = { targetPath, block ->
+                            IosSecurityScopedStorage.withAccessAsync(
+                                targetPath, DirUsage.BookTree,
+                            ) { readPath ->
+                                block(readPath)
+                            }
+                        },
+                    )
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -513,7 +574,7 @@ object IosPlatformCapabilities : NativePlatformCapabilities {
         scope = scope,
     )
 
-    /** 选文件导入: 面板回传的临时件先复制进沙盒再走上架链, 不经列表勾选。 */
+    /** 选文件导入: 选择器已登记 security-scoped bookmark, 直接引用原文件路径上架。 */
     override fun importPickedBookFiles(
         files: List<PickedFile>,
         onComplete: () -> Unit,
@@ -523,10 +584,7 @@ object IosPlatformCapabilities : NativePlatformCapabilities {
         onComplete,
         onNeedBooksDir = { ensureBookSaveDirSelected(currentCoroutineContext()[Job]) },
         scope = scope,
-        onRelease = {
-            // 导入已把内容复制进沙盒; 无论成功/取消/失败都只清本次交付的临时副本
-            files.forEach { PlatformServiceProviders.get().files.discardPickedFile(it.ref) }
-        },
+        copyToSandbox = false,
     )
 
     override fun updateImportBookFilter(key: String) = NativeImportBook.updateFilter(key)
@@ -583,6 +641,12 @@ object IosPlatformCapabilities : NativePlatformCapabilities {
 
     override fun getAppVersionName(): String? =
         NSBundle.mainBundle.objectForInfoDictionaryKey("CFBundleShortVersionString") as? String
+
+    // iOS 16 起才有 requestSceneOrientation 使用的 scene geometry 方向请求通道;
+    // iPad 多任务方向由系统控制, 不接受应用方向设置, 不展示无效方向选项
+    override fun hasScreenOrientation(): Boolean =
+        NSProcessInfo.processInfo.operatingSystemVersion.useContents { majorVersion >= 16 } &&
+            !isTablet()
 
     // 当前是否横屏: UIScreen.bounds 随界面方向变化 (nativeBounds 恒竖屏基准, 不能用)
     override fun isLandscape(): Boolean =
@@ -660,64 +724,6 @@ object IosPlatformCapabilities : NativePlatformCapabilities {
     override suspend fun openLocalFileWithSystem(path: String) {
         withContext(Dispatchers.Main) {
             presentShareSheet(listOf(NSURL.fileURLWithPath(path.removePrefix("file://"))))
-        }
-    }
-
-    // 对照 RemoteBookActivity.startRead 的 archive 分支: 在书籍保存目录里找已下载的压缩包,
-    // 找到就交文件关联分发链, 没找到就弹确认框由调用方重新下载后重试。
-    // native 端无"压缩包内选章阅读"UI, 与 NativeImportBook.openReader 同口径走
-    // FileAssociationDispatch 的直接导入链 (平台能力上限, 不假装与 app 端等价)
-    override fun startReadRemoteArchive(
-        fileName: String,
-        scope: CoroutineScope,
-        stages: ImportStageHost,
-        onNeedDownload: () -> Unit,
-    ) {
-        // 请求作用域持有本次阅读: 页面/调用方真退即停止分发
-        scope.launch {
-            // 与 NativeFileBookAccessor 的有效书籍保存目录同源 (用户在"书籍保存位置"选定);
-            // 选定目录在沙盒外, 存在性检查与分发全程在授权内
-            withContext(Dispatchers.IO) {
-                val path = effectiveBookSaveDir()?.let { "$it/$fileName" }
-                val exists = path?.let { candidate ->
-                    runCatching {
-                        withLocalDirAccess(candidate) { File(it).exists() }
-                    }.getOrDefault(false)
-                } ?: false
-                if (path != null && exists) {
-                    try {
-                        // 与 openImportFile 同一合同: 协调内只判定类型, 用户在协调外确认, 再重取地址分发
-                        val unknown = IosSecurityScopedStorage.withAccessAsync(path, DirUsage.BookTree) {
-                            FileAssociationDispatch.isUnknownFile(it)
-                        }
-                        val unknownName = path.substringAfterLast('/')
-                        if (unknown && !stages.confirmUnknownFile(
-                                title = syncGetString("draw"),
-                                message = "无法识别的文件: $unknownName\n是否按书籍文件尝试导入？",
-                                okText = syncGetString("ok"),
-                            )
-                        ) {
-                            return@withContext
-                        }
-                        IosSecurityScopedStorage.withAccessAsync(path, DirUsage.BookTree) { scopedPath ->
-                            FileAssociationDispatch.dispatch(scopedPath, onUnknownFile = { true })
-                        }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        AppLog.put("阅读压缩包失败: $path\n${e.message}", e)
-                        Toasters.get().toast(e.message ?: "没有访问权限")
-                    }
-                    return@withContext
-                }
-                // 缺包确认: 阶段归本页请求 (挂起等真回执, 不用 UIAlertController)
-                val action = stages.confirm(
-                    title = syncGetString("draw"),
-                    message = syncGetString("archive_not_found"),
-                    okText = syncGetString("ok"),
-                )
-                if (action == ImportConfirmAction.Ok) onNeedDownload()
-            }
         }
     }
 
@@ -999,13 +1005,6 @@ object IosPlatformCapabilities : NativePlatformCapabilities {
         if (books.isEmpty()) return
         enqueueExport(books, label = " (自定义章节)") { ExportMode.CustomEpub(scopeChapters, size) }
     }
-
-    override fun toggleExportUseReplace() {
-        val enabled = !prefs.getBoolean(PreferKey.exportUseReplace, true)
-        prefs.putBoolean(PreferKey.exportUseReplace, enabled)
-    }
-
-    override fun exportUseReplace(): Boolean = prefs.getBoolean(PreferKey.exportUseReplace, true)
 
     override fun showExportConfig() {
         // 弹共享实现 (与鸿蒙/安卓/桌面同一形制): 表单 + 确定, 字段与原版 dialog_export_config.xml 对齐

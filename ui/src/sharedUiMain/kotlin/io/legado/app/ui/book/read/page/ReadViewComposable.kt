@@ -34,6 +34,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import io.legado.app.constant.AppLog
 import io.legado.app.constant.PreferKey
 import io.legado.app.help.book.isLocal
 import io.legado.app.help.config.PreferenceProviders
@@ -60,6 +61,7 @@ import io.legado.app.ui.root.PlatformCapabilityProviders
 import io.legado.app.ui.widget.dialog.encodePhotoOverlayPayload
 import io.legado.app.utils.formatTimeOfDay
 import io.legado.app.utils.systemCurrentTimeMillis
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
@@ -350,9 +352,8 @@ fun ReadViewComposable(
                 0 -> onClick(null)
                 1 -> viewModel.turnPageByClick(PageDirectionShared.NEXT)
                 2 -> viewModel.turnPageByClick(PageDirectionShared.PREV)
-                3 -> viewModel.moveToNextChapter()
-                // 原版 moveToPrevChapter(toLast = false)：切上一章后落到章首而非章末
-                4 -> viewModel.moveToPrevChapter(toLast = false)
+                3 -> viewModel.moveToNextChapter(resetOffset = true)
+                4 -> viewModel.moveToPrevChapter(toLast = false, resetOffset = true)
                 else -> onAction(action)
             }
         }
@@ -941,7 +942,7 @@ fun ReadViewComposable(
                         // dragHandle / showSelectionMenu）：桌面端此前没有手柄分支，鼠标按下手柄
                         // 直接走"取消选区"，游标拖不动
                         handleAt = { x, y -> latestHandleAt(x, y) },
-                        dragHandle = { handle, x, y -> latestDragHandle(handle, x, y) },
+                        dragHandle = { handle, x, y -> latestDragHandle(handle, x, y).let { } },
                         onHandleDragEnd = {
                             selection.resetReverseCursor()
                             latestShowSelectionMenu()
@@ -993,11 +994,15 @@ private fun dispatchColumnClick(
                     viewModel.chapterList.value.getOrNull(hit.page.chapterIndex) ?: return false
                 val source = viewModel.bookSource.value ?: return false
                 scope.launch {
-                    runCatching {
+                    try {
                         val rule = AnalyzeRuleFactories.create(book, source)
                         rule.setBaseUrl(chapter.url)
                         rule.chapter = chapter
                         rule.evalJS(column.onClick)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        AppLog.put("执行图片点击规则出错\n${column.onClick}\n${e.message}", e)
                     }
                 }
                 return true

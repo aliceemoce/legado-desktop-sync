@@ -6,6 +6,7 @@ import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookGroup
 import io.legado.app.data.entities.getRealBookSort
+import io.legado.app.data.entities.sortedByBookSort
 import io.legado.app.help.book.isLocal
 import io.legado.app.help.casUpdate
 import io.legado.app.help.config.AppConfigProviders
@@ -15,7 +16,6 @@ import io.legado.app.help.service.UpdateBookCallbacks
 import io.legado.app.help.service.UpdateBookShared
 import io.legado.app.ui.root.screenModelScope
 import io.legado.app.utils.FlowBus
-import io.legado.app.utils.cnCompare
 import kotlinx.atomicfu.atomic
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
@@ -160,8 +160,10 @@ class BookshelfViewModel {
      */
     private val booksFlowJobs = atomic<Map<Long, Job>>(emptyMap())
 
-    /** 组合中的分组页登记 (UI DisposableEffect 维护), 失活→激活时据此恢复全部订阅 */
-    private val composedGroupIds = mutableSetOf<Long>()
+    /** 组合中的分组页登记 (UI DisposableEffect 维护), 失活→激活时据此恢复全部订阅;
+     *  不可变快照 + CAS 发布: UI 线程写与 flow collector (Default) 读并发, 读侧一次
+     *  volatile 取值即得原子快照 (与 [booksFlowJobs] 同一机制) */
+    private val composedGroupIds = atomic<Set<Long>>(emptySet())
 
     /** 分组列表流订阅 job */
     private var bookGroupsJob: Job? = null
@@ -226,7 +228,7 @@ class BookshelfViewModel {
             startBookGroupsFlow()
             // 恢复订阅: 当前分组 + 组合中的相邻分组页
             ensureGroupFlow(_currentGroupId.value)
-            composedGroupIds.forEach { ensureGroupFlow(it) }
+            composedGroupIds.value.forEach { ensureGroupFlow(it) }
         } else {
             bookGroupsJob?.cancel()
             bookGroupsJob = null
@@ -244,7 +246,27 @@ class BookshelfViewModel {
             bookGroupDao.flowShow().distinctUntilChanged().conflate().catch {
                 AppLog.put("书架分组数据加载出错", it)
             }.collect { groups ->
+                val previousGlobalSort = appConfig.bookshelfSort
+                val previousSorts = _bookGroups.value
+                    .associateBy { it.groupId }
+                    .mapValues { (_, group) -> group.getRealBookSort(previousGlobalSort) }
+                    .plus(BookGroup.IdRoot to previousGlobalSort)
                 _bookGroups.value = groups
+                (composedGroupIds.value + _currentGroupId.value).forEach { groupId ->
+                    val sort = groups.find { it.groupId == groupId }
+                        ?.getRealBookSort(previousGlobalSort) ?: previousGlobalSort
+                    if (previousSorts[groupId] == sort) return@forEach
+                    detachGroupJob(groupId)?.cancel()
+                    ensureGroupFlow(groupId)
+                }
+                // 分组开关快照更新后重评当前/已组合分组的非空缓存: 关闭期间未消耗一次性
+                // 标记的组, 打开后立即补触发一次 (每进程一次, 已触发过的组不重跑);
+                // 已离开组合的分组缓存留存但不重评, 不为其启动自动刷新
+                (composedGroupIds.value + _currentGroupId.value).forEach { groupId ->
+                    booksCache.value[groupId]?.takeIf { it.isNotEmpty() }?.let {
+                        autoUpdateGroup(groupId, it)
+                    }
+                }
                 // 首次拿到分组列表后, 若仍是默认 IdAll 且分组非空, 自动切到首个分组
                 if (_currentGroupId.value == BookGroup.IdAll && groups.isNotEmpty()) {
                     selectGroup(groups.first().groupId)
@@ -276,7 +298,7 @@ class BookshelfViewModel {
                     // catch 是终结性操作: 捕获后流结束、job 摘除, 此后由下次流重启
                     // (selectGroup/upSort/setBookshelfActive) 恢复订阅 (对齐原版 catch 打日志语义)
                     AppLog.put("书架书籍数据加载出错 groupId=$groupId", it)
-                }.map { list -> sortBooks(list, sortOf(groupId)) }
+                }.map { list -> list.sortedByBookSort(sortOf(groupId)) }
                     // debounce(100) 与拆分前完全一致: 曾试过"首发射直通 + 后续 100ms 聚合",
                     // 但实测对启动那 470ms 首绘没有可测影响, 而本文件是桌面/iOS/鸿蒙三端共用的
                     // 书架数据链 → 拿不到三端回归就不留未证实的行为改动。
@@ -304,7 +326,7 @@ class BookshelfViewModel {
 
     /** 分组书籍流发射回调: 回填缓存, 触发自动更新, 当前分组同步 [_books] (去重由
      *  distinctUntilChanged 与 StateFlow 按 [Book.equals] 全字段语义承接) */
-    private fun onGroupBooks(groupId: Long, list: List<Book>) {
+    private suspend fun onGroupBooks(groupId: Long, list: List<Book>) {
         updateBooksCache(groupId, list)
         autoUpdateGroup(groupId, list)
         if (groupId == _currentGroupId.value) {
@@ -314,13 +336,13 @@ class BookshelfViewModel {
 
     /** 组合中的分组页登记并确保其数据流在跑 (当前 + 相邻页共 ≤3 个流, 对齐原版) */
     fun onGroupPageComposed(groupId: Long) {
-        composedGroupIds += groupId
+        composedGroupIds.casUpdate { it + groupId }
         ensureGroupFlow(groupId)
     }
 
     /** 分组页离开组合, 取消对应数据流 (对齐原版 fragment 销毁取消订阅) */
     fun onGroupPageDisposed(groupId: Long) {
-        composedGroupIds -= groupId
+        composedGroupIds.casUpdate { it - groupId }
         releaseGroupFlow(groupId)
     }
 
@@ -352,35 +374,22 @@ class BookshelfViewModel {
     }
 
     /**
-     * 排序书籍 (对照 app 端 BookshelfState1.sortBooks / BookshelfState2.sortBooks)。
-     *
-     * sort:
-     * - 0: 阅读时间 (durChapterTime 倒序)
-     * - 1: 更新时间 (latestChapterTime 倒序)
-     * - 2: 书名 (cnCompare 拼音序)
-     * - 3: 手动 (order 正序)
-     * - 4: 综合时间 (max(latestChapterTime, durChapterTime) 倒序)
-     * - 5: 作者 (cnCompare 拼音序); 原版只有 style1 的 BooksFragment 有该档,
-     *   style2 落 else 按阅读时间, 此处统一取 style1 的超集
-     */
-    private fun sortBooks(list: List<Book>, sort: Int): List<Book> = when (sort) {
-        1 -> list.sortedByDescending { it.latestChapterTime }
-        2 -> list.sortedWith { a, b -> a.name.cnCompare(b.name) }
-        3 -> list.sortedBy { it.order }
-        4 -> list.sortedByDescending { maxOf(it.latestChapterTime, it.durChapterTime) }
-        5 -> list.sortedWith { a, b -> a.author.cnCompare(b.author) }
-        else -> list.sortedByDescending { it.durChapterTime }
-    }
-
-    /**
-     * 进分组时自动更新目录 (对照 app 端 observeGroupBooks 的 onEach:
+     * 分组书籍流发射/分组开关快照更新后的自动更新判定 (对照原版 observeGroupBooks 的 onEach:
      * `markGroupAutoUpdated(groupId) && AppConfig.autoRefreshBook` 才 scheduleAutoUpdate)。
      *
+     * 全局开关、有效列表非空与分组资格全部通过后才消耗一次性标记并调 scheduleAutoUpdate:
+     * 关闭状态不消耗标记, 打开后仍可由流更新重评补触发。分组资格读分组快照里该页自身的
+     * 开关, 全部/本地/未分组/更新失败这些虚拟页与普通页同样按自身开关判定, 不逐次查库;
+     * 样式2 根级没有分组行, 只受全局开关控制。
      * markGroupAutoUpdated 每分组每进程只返回一次 true, 避免重组/翻页反复触发。
      */
-    private fun autoUpdateGroup(groupId: Long, books: List<Book>) {
+    private suspend fun autoUpdateGroup(groupId: Long, books: List<Book>) {
         val shared = updateBookShared ?: return
-        if (shared.markGroupAutoUpdated(groupId) && appConfig.autoRefreshBook) {
+        if (books.isEmpty() || !appConfig.autoRefreshBook) return
+        val groupEnabled = groupId == BookGroup.IdRoot ||
+            _bookGroups.value.find { it.groupId == groupId }?.enableRefresh == true
+        if (!groupEnabled) return
+        if (shared.markGroupAutoUpdated(groupId)) {
             shared.scheduleAutoUpdate(books)
         }
     }
@@ -464,7 +473,7 @@ class BookshelfViewModel {
         // 全量重绑, 已实例化 fragment 均 upRecyclerData 重订阅)。
         // 经 ensureGroupFlow 而非直接 startGroupFlow: 不可见时不订阅 (对齐原版非 RESUMED
         // 不收集), 恢复时由 setBookshelfActive 重订
-        (composedGroupIds + _currentGroupId.value).forEach { id ->
+        (composedGroupIds.value + _currentGroupId.value).forEach { id ->
             detachGroupJob(id)?.cancel()
             ensureGroupFlow(id)
         }

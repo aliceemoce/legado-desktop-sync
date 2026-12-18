@@ -88,6 +88,7 @@
     <string name="speak_engine">朗读引擎</string>
     <string name="sys_tts_config">系统 TTS 设置</string>
     <string name="sys_tts_config_summary">打开系统 TTS 设置界面</string>
+    <string name="cannot_open_system_tts_settings">无法打开系统朗读设置</string>
     <string name="chapter_list">目录</string>
     <string name="bookmark">书签</string>
     <string name="export">导出</string>
@@ -178,6 +179,7 @@
     <string name="enable_selection">启用所选</string>
     <string name="disable_selection">禁用所选</string>
     <string name="selection_to_top">置顶所选</string>
+    <string name="selection_unpin">取消置顶所选</string>
     <string name="selection_to_bottom">置底所选</string>
     <string name="export_selection">导出所选</string>
     <string name="book_info">书籍信息</string>
@@ -232,6 +234,25 @@
     <string name="publish_lyric_summary">当前歌词行推到 now-playing 标题 (车机 / 蓝牙 / 锁屏), 会顶掉章节名</string>
     <string name="audio_energy_glow_title">动态文本辉光</string>
     <string name="audio_edge_glow_title">边缘光效</string>
+    <string name="audio_lyric_overlay">桌面歌词</string>
+    <string name="audio_pick_lrc">选择歌词文件</string>
+    <string name="audio_lyric_overlay_style">歌词外观</string>
+    <string name="audio_lyric_overlay_enable">开启桌面歌词</string>
+    <string name="audio_lyric_overlay_disable">关闭桌面歌词</string>
+    <string name="audio_lyric_overlay_no_sync">暂无同步歌词</string>
+    <string name="audio_lyric_overlay_permission_toast">请在音频页允许显示在其他应用上层后开启桌面歌词</string>
+    <string name="audio_lyric_overlay_permission_rationale">桌面歌词需要允许显示在其他应用上层</string>
+    <string name="audio_lyric_overlay_text_mode">显示内容</string>
+    <string name="audio_lyric_overlay_bilingual">原文和翻译</string>
+    <string name="audio_lyric_overlay_original_only">只显示原文</string>
+    <string name="audio_lyric_overlay_translation_preferred">优先显示翻译</string>
+    <string name="audio_lyric_overlay_show_next_line">显示下一句歌词</string>
+    <string name="audio_lyric_overlay_width">宽度 %1$d dp</string>
+    <string name="audio_lyric_overlay_font_size">字号 %1$d sp</string>
+    <string name="audio_lyric_overlay_background_alpha">背景不透明度 %1$d%</string>
+    <string name="audio_lyric_overlay_text_color">文字颜色</string>
+    <string name="audio_lyric_overlay_pip_size">画中画窗口大小由系统控制</string>
+    <string name="audio_lyric_overlay_system_style">歌词组件由系统绘制，这里只能选择显示内容</string>
     <string name="all_source">全部书源</string>
     <string name="precision_search">精准搜索</string>
     <string name="screen">筛选</string>
@@ -292,6 +313,7 @@
     <string name="custom_export">自定义导出</string>
     <string name="filter_book_type">按类型筛选</string>
     <string name="import_file_name">导入文件名</string>
+    <string name="import_media_dir">导入媒体/漫画目录</string>
     <string name="local_book">本地书籍</string>
     <string name="menu_download_after">下载之后章节</string>
     <string name="menu_download_all">下载全部章节</string>
@@ -334,10 +356,11 @@
     <string name="web_service_wake_lock">WebService唤醒锁</string>
     <string name="web_service_wake_lock_summary">开启web服务的时候启用唤醒锁,有些手机开启唤醒锁会被杀后台</string>
     <string name="predictive_back_title">预测式返回手势</string>
-    <string name="predictive_back_summary">从屏幕边缘滑动返回时页面跟着手指移动（Android 14 及以上），松手后按位移与速度决定是否返回；关闭后改为按下即判定。</string>
+    <string name="predictive_back_summary">Android 14 及以上生效。</string>
     <string name="user_agent">用户代理</string>
     <string name="threads_num_title">更新和搜索线程数（太多会卡顿）</string>
-    <string name="bitmap_cache_size">图片绘制缓存</string>
+    <string name="default_concurrent_rate">默认并发率</string>
+    <string name="default_concurrent_rate_s">书源未设置并发率时使用的并发率</string>
     <string name="clear_cache">清理缓存</string>
     <string name="clear_cache_summary">清除已下载书籍和字体缓存</string>
     <string name="clear_webview_data">清除 WebView 数据</string>
@@ -346,9 +369,11 @@
     <string name="shrink_database_summary">减小数据库文件的大小</string>
     <string name="auto_check_update">自动检查更新</string>
     <string name="check_update">检查更新</string>
-    <string name="update_to_variant_title">检查更新查找版本</string>
-    <string name="update_to_variant_summary">检查更新时查找其他签名版本</string>
+    <string name="update_to_variant_title">更新渠道</string>
+    <string name="update_to_variant_summary">检查更新时查找正式发布还是测试发布</string>
     <string name="pref_cronet_summary">使用 Cronet 网络组件</string>
+    <string name="auto_pip_title">自动画中画</string>
+    <string name="auto_pip_summary">视频播放时返回主屏幕，自动进入画中画</string>
     <string name="server_config">服务器配置</string>
     <string name="create">新建</string>
     <string name="text_default">默认</string>
@@ -392,6 +417,7 @@
     <string name="customize_day_theme">自定义白天主题</string>
     <string name="customize_night_theme">自定义夜间主题</string>
     <string name="monet_color_extract">莫奈取色</string>
+    <string name="monet_color_follow_summary">用壁纸主色，更换壁纸后自动跟随</string>
     <string name="monet_color_extract_failed">未能获取壁纸颜色</string>
     <string name="dark_theme">深色模式</string>
     <string name="default_cover">默认封面</string>
@@ -424,7 +450,6 @@
     <string name="bookshelf_px_0">按阅读时间</string>
     <string name="bookshelf_px_1">按更新时间</string>
     <string name="bookshelf_px_2">按书名</string>
-    <string name="bookshelf_px_3">手动排序</string>
     <string name="bookshelf_px_4">综合排序</string>
     <string name="bookshelf_px_5">按作者</string>
     <string name="theme_list">主题列表</string>
@@ -462,8 +487,6 @@
     <string name="pt_auto_refresh">自动刷新</string>
     <string name="click_book_open_read">点击书籍按类型直达</string>
     <string name="click_book_open_read_summary">在首页、搜索、发现里点击书籍时跳过详情直接进对应界面（视频→播放页、RSS→阅读页，搜索与发现里的音频书→音频页）；长按仍进详情。</string>
-    <string name="media_button_on_exit_title">全程响应耳机按键</string>
-    <string name="media_button_on_exit_summary">即使退出软件也响应耳机按键</string>
     <string name="read_aloud_by_media_button_title">耳机按键启动朗读</string>
     <string name="read_aloud_by_media_button_summary">通过耳机按键来启动朗读</string>
     <string name="auto_next_page">自动翻页</string>
@@ -493,10 +516,9 @@
     <string name="explore_style">样式</string>
     <string name="explore_style_video">视频</string>
     <string name="home">主页</string>
-    <string name="home_manage">管理组件</string>
+    <string name="home_manage">栏目管理</string>
     <string name="home_more">更多</string>
-    <string name="home_tab_empty">此分组无组件，点击右上角+添加</string>
-    <string name="home_tab_manage">管理分组</string>
+    <string name="home_tab_empty">此分组无栏目，点击右上角+添加</string>
     <string name="my">我的</string>
     <string name="language">语言</string>
     <string name="add_to_text_context_menu_s">长按文字在操作菜单中显示阅读</string>
@@ -739,6 +761,9 @@
     <string name="bookmark_content">内容</string>
     <string name="bookmark_note">备注内容</string>
     <string name="search_scope">搜索范围</string>
+    <string name="search_tags">标签</string>
+    <string name="search_tags_rule">搜索标签（searchTags）</string>
+    <string name="delete_tag">删除标签 %1$s</string>
     <string name="source_variable_tab">源变量</string>
     <string name="book_variable_tab">书籍变量</string>
     <string name="variable_key">变量名</string>
@@ -747,12 +772,10 @@
     <string name="variable_empty">暂无变量</string>
     <string name="group_edit">编辑分组</string>
     <string name="group_add">添加分组</string>
-    <string name="allow_drop_down_refresh">允许下拉刷新</string>
     <string name="book_sort_default">默认</string>
     <string name="book_sort_reading_time">按阅读时间</string>
     <string name="book_sort_update_time">按更新时间</string>
     <string name="book_sort_name">按书名</string>
-    <string name="book_sort_manual">手动排序</string>
     <string name="book_sort_comprehensive">综合排序</string>
     <string name="book_sort_author">按作者</string>
     <string name="txt_toc_rule_edit_name">名称</string>
@@ -1072,9 +1095,9 @@
     <string name="home_style_infinite_grid">瀑布网格</string>
     <string name="home_style_cover_row">横向封面</string>
     <string name="home_style">样式</string>
-    <string name="home_add_section">添加组件</string>
-    <string name="home_edit_section">编辑组件</string>
-    <string name="home_section_title">组件标题</string>
+    <string name="home_add_section">添加栏目</string>
+    <string name="home_edit_section">编辑栏目</string>
+    <string name="home_section_title">栏目标题</string>
     <string name="home_select_source">选择书源</string>
     <string name="home_select_category">选择分类</string>
     <string name="home_pick_favorite">从收藏中选取</string>
@@ -1088,11 +1111,11 @@
     <string name="home_tab_edit">编辑分组</string>
     <string name="home_tab_title">分组名称</string>
     <string name="home_tab_name_duplicate">分组名称已存在</string>
-    <string name="home_tab_section_count">%1$d 个组件</string>
+    <string name="home_tab_section_count">%1$d 个栏目</string>
     <string name="home_tab_delete_confirm">删除分组"%1$s"？</string>
-    <string name="home_tab_delete_confirm_with_sections">分组"%1$s"包含%2$d个组件，将一并删除</string>
-    <string name="home_manage_for_tab">管理"%1$s"组件</string>
-    <string name="home_manage_empty">此分组无组件，点击右上角+添加</string>
+    <string name="home_tab_delete_confirm_with_sections">分组"%1$s"包含%2$d个栏目，将一并删除</string>
+    <string name="home_manage_for_tab">管理"%1$s"栏目</string>
+    <string name="home_add_pick_explore">从书源发现分类中选取</string>
     <string name="load_default_http_tts_failed">加载默认 HttpTTS 失败
 %1$s</string>
     <string name="webdav_sync_progress_failed">WebDav 同步阅读进度失败
@@ -1192,7 +1215,6 @@ Windows: winget install shinchiro.mpv 或 scoop install mpv,
     <string name="mpv_open_website">打开 mpv 官网</string>
     <string name="mpv_auto_download">自动下载便携版</string>
     <string name="mpv_downloading">正在准备 mpv 便携版...</string>
-    <string name="mpv_downloading_percent">正在下载 mpv 便携版... %1$s%%</string>
     <string name="mpv_download_failed">下载 mpv 失败: %1$s
 可改用 winget/scoop 安装, 或手动下载后在配置项 mpvPath 指定</string>
     <string name="mpv_redetect">重新检测</string>
@@ -1318,7 +1340,7 @@ Windows: winget install shinchiro.mpv 或 scoop install mpv,
     <string name="toc_updateing">更新目录中</string>
     <string name="webdav_application_authorization_error">webDav应用验证失败</string>
     <string name="replace_rule_invalid">替换规则为空或者不满足正则表达式要求</string>
-    <string name="thread_count">线程数</string>
+    <string name="thread_count">线程数与并发率</string>
     <string name="delete_book_file">删除源文件</string>
     <string name="cloud_progress_exceeds_current">云端进度超过当前进度，是否同步？</string>
     <string name="reply_review_to">回复: %1$s</string>
@@ -1331,7 +1353,6 @@ Windows: winget install shinchiro.mpv 或 scoop install mpv,
     <string name="bg_alpha">背景透明度</string>
     <string name="bg_color">背景颜色</string>
     <string name="bg_image">背景图片</string>
-    <string name="bitmap_cache_size_summary">当前最大缓存 %s MB</string>
     <string name="book_info_edit">书籍信息编辑</string>
     <string name="book_tree_uri_s">从其它应用打开的书籍保存位置</string>
     <string name="book_url">书籍地址</string>
@@ -1380,8 +1401,6 @@ Windows: winget install shinchiro.mpv 或 scoop install mpv,
     <string name="share_layout">共用布局</string>
     <string name="share_selected_source">分享选中源</string>
     <string name="source_edit_max_line_summary">%s,设置行数小于屏幕可显示的最大行数可以更方便的滑动到其他的字段进行编辑</string>
-    <string name="source_filter_rule_delete_all_confirm">删除全部筛选规则？</string>
-    <string name="source_filter_rule_empty">还没有筛选规则，点右上角 + 添加</string>
     <string name="style_name">样式名称：</string>
     <string name="sure_clear_search_history">是否确认清除所有搜索历史记录</string>
     <string name="system_tts">系统 TTS</string>
@@ -1391,6 +1410,7 @@ Windows: winget install shinchiro.mpv 或 scoop install mpv,
     <string name="text_font">字体</string>
     <string name="text_font_weight_converter">文章字重切换</string>
     <string name="text_indent">缩进</string>
+    <string name="text_indent_level">缩进%1$d</string>
     <string name="text_letter_spacing">字距</string>
     <string name="text_underline">文字下划线</string>
     <string name="threads_num">当前线程数 %s</string>
@@ -1443,16 +1463,12 @@ Windows: winget install shinchiro.mpv 或 scoop install mpv,
         <item>my</item>
     </string-array>
     <string-array name="default_app_variant">
-        <item>当前</item>
         <item>正式版</item>
         <item>测试版</item>
-        <item>共存版</item>
     </string-array>
     <string-array name="default_app_variant_value">
-        <item>default_version</item>
         <item>official_version</item>
         <item>beta_release_version</item>
-        <item>beta_releaseA_version</item>
     </string-array>
     <string-array name="screen_direction_title">
         <item>跟随系统</item>
@@ -1699,7 +1715,6 @@ Windows: winget install shinchiro.mpv 或 scoop install mpv,
     <string name="sure_upload">远程webDav链接已存在，是否继续</string>
     <string name="no_books_dir">没有设置书籍保存位置!</string>
     <string name="no_book_found_bookshelf">未在书架上找到所选书籍, 是否重新导入？</string>
-    <string name="archive_not_found">未能在书籍保存目录找到压缩文件，是否重新导入？</string>
     <string name="agree">同意</string>
     <string name="refuse">拒绝</string>
     <string name="create_folder">创建文件夹</string>
@@ -1719,7 +1734,6 @@ Windows: winget install shinchiro.mpv 或 scoop install mpv,
     <string name="default_version">当前</string>
     <string name="official_version">正式版</string>
     <string name="beta_release_version">测试版</string>
-    <string name="beta_releaseA_version">共存版</string>
     <string name="read_aloud_read_phone_state_permission_rationale">阅读需要读取手机状态实现来电期间暂停朗读功能</string>
     <string name="sys_image_picker">系统图片选择器</string>
     <string name="source_filter_rule_filtered_count">筛除 %1$d 本</string>
@@ -1742,7 +1756,6 @@ Windows: winget install shinchiro.mpv 或 scoop install mpv,
         <item>按阅读时间</item>
         <item>按更新时间</item>
         <item>按书名</item>
-        <item>手动排序</item>
         <item>综合排序</item>
         <item>按作者</item>
     </string-array>
@@ -1821,6 +1834,17 @@ Windows: winget install shinchiro.mpv 或 scoop install mpv,
     <string name="tvbox_searchable">可搜索</string>
     <string name="tvbox_filterable">可筛选</string>
     <string name="tvbox_jars">Spider 脚本包</string>
+    <string name="compat_pack_section">兼容包</string>
+    <string name="compat_pack_install">安装</string>
+    <string name="compat_pack_update">更新</string>
+    <string name="compat_pack_uninstall">卸载</string>
+    <string name="compat_pack_installed">已安装</string>
+    <string name="compat_pack_downloading">正在下载…</string>
+    <string name="compat_pack_download_progress">已下载 %1$d / %2$d 字节</string>
+    <string name="compat_pack_restart_required">重启后生效</string>
+    <string name="compat_pack_install_request_title">缺少运行时</string>
+    <string name="compat_pack_install_request_message">尚未安装 %1$s 运行时。现在安装吗？安装后需重启应用；当前操作不会自动重试。</string>
+    <string name="compat_pack_remove_confirm">确认卸载 %1$s？重启应用后生效。</string>
     <string name="tvbox_jar_idle">未下载</string>
     <string name="tvbox_jar_loading">下载装载中</string>
     <string name="tvbox_jar_ready">已就绪</string>

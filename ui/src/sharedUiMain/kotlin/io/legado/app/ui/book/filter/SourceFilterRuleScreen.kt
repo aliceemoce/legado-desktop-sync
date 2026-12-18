@@ -1,87 +1,51 @@
 package io.legado.app.ui.book.filter
 
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
-import androidx.compose.material.DropdownMenuItem
 import androidx.compose.material.Icon
 import androidx.compose.material.IconButton
-import androidx.compose.material.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import io.legado.app.data.entities.SourceFilterRule
 import io.legado.app.ui.compose.component.AlertButton
 import io.legado.app.ui.compose.component.AppAlertDialog
-import io.legado.app.ui.compose.component.AppCheckbox
-import io.legado.app.ui.compose.component.AppDropdownMenu
 import io.legado.app.ui.compose.component.AppSearchField
-import io.legado.app.ui.compose.component.AppSwitch
 import io.legado.app.ui.compose.component.AppTitleBar
+import io.legado.app.ui.compose.component.ManageRuleItem
 import io.legado.app.ui.compose.component.OverflowMenu
+import io.legado.app.ui.compose.component.RuleImportMenuItems
 import io.legado.app.ui.compose.component.RuleManageScaffold
 import io.legado.app.ui.compose.component.SelectAction
 import io.legado.app.ui.compose.component.SelectActionBar
 import io.legado.app.ui.compose.component.dragSelectable
 import io.legado.app.ui.compose.theme.AppTheme
-import io.legado.app.ui.compose.theme.AppTheme.DesignTokens
 import legado.ui.generated.resources.Res
 import legado.ui.generated.resources.add
 import legado.ui.generated.resources.cancel
 import legado.ui.generated.resources.delete
-import legado.ui.generated.resources.delete_all
 import legado.ui.generated.resources.disable_selection
 import legado.ui.generated.resources.draw
-import legado.ui.generated.resources.edit
 import legado.ui.generated.resources.enable_selection
 import legado.ui.generated.resources.export_selection
 import legado.ui.generated.resources.ic_add
-import legado.ui.generated.resources.ic_edit
-import legado.ui.generated.resources.ic_more_vert
-import legado.ui.generated.resources.import_local
-import legado.ui.generated.resources.import_on_line
-import legado.ui.generated.resources.more_menu
 import legado.ui.generated.resources.ok
 import legado.ui.generated.resources.search
 import legado.ui.generated.resources.selection_to_bottom
 import legado.ui.generated.resources.selection_to_top
 import legado.ui.generated.resources.source_filter_rule
-import legado.ui.generated.resources.source_filter_rule_delete_all_confirm
-import legado.ui.generated.resources.source_filter_rule_empty
 import legado.ui.generated.resources.sure_del
 import legado.ui.generated.resources.to_bottom
 import legado.ui.generated.resources.to_top
 import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.compose.resources.stringResource
-import sh.calvin.reorderable.ReorderableCollectionItemScope
 
 /**
- * 源过滤规则列表 Screen (KMP 版, sharedUiMain 共享)。
- *
- * 对照 app 端 `SourceFilterRuleActivity.Content` 下沉, 复用 shared/compose/component 的
- * `RuleManageScaffold` 骨架 + 通用组件 (AppTitleBar/AppSearchField/AppDropdownMenu/
- * OverflowMenu/SelectActionBar/AppCheckbox/AppSwitch/dragSelectable 等):
- * - 数据/选中/查询状态由调用方(Activity 壳层)持有并打包成 [SourceFilterRuleUiState],
- *   本 Composable 纯渲染 + 通过 [SourceFilterRuleUiActions] 回调驱动平台层
- * - 路由跳转 / appDb / showDialogFragment / alert 全部走 actions 回调,
- *   不直接依赖 Activity/Intent/Android 框架
- * - 字符串走 [rememberString](key), app 端 getIdentifier 命中 R.string, desktop 返回 key 本身
- * - 图标走 [rememberPainter](key), app 端命中 R.drawable, desktop 未注册返回 Help 占位
- * - 删除确认(批量/单条/全部)用 [AppAlertDialog] 替代 app 端 alert 扩展,
- *   commonMain 无 android.app.AlertDialog 依赖; 确认后回调 actions 执行真正删除
+ * 筛选规则管理页状态。页面复用 [RuleManageScaffold] 与 [SelectActionBar]，
+ * 通过 [SourceFilterRuleUiActions] 处理交互，批量与单条删除使用 [AppAlertDialog] 确认。
  */
 data class SourceFilterRuleUiState(
     val rules: List<SourceFilterRule> = emptyList(),
@@ -90,11 +54,8 @@ data class SourceFilterRuleUiState(
 )
 
 /**
- * 平台行为回调集合。宿主(Activity/Dialog 壳层)实现本接口, 在方法内桥接
- * appDb / ViewModel / showDialogFragment / 文件 launcher / alert 等平台依赖。
- *
- * 删除类回调([onDeleteSelection]/[onDeleteRule]/[onDeleteAll]) 在 shared 层
- * 确认对话框 OK 后才调用, 宿主实现无需再弹确认框。
+ * 筛选规则管理页交互，由路由桥接状态更新、数据操作与弹窗。
+ * [onDeleteSelection]、[onDeleteRule] 仅在用户确认删除后调用。
  */
 interface SourceFilterRuleUiActions {
     /** 返回上一页 */
@@ -123,9 +84,6 @@ interface SourceFilterRuleUiActions {
 
     /** 单条删除 (确认对话框 OK 后调用) */
     fun onDeleteRule(rule: SourceFilterRule)
-
-    /** 删除全部 (确认对话框 OK 后调用) */
-    fun onDeleteAll()
 
     /** 启用选中项 */
     fun onEnableSelection()
@@ -162,6 +120,9 @@ interface SourceFilterRuleUiActions {
 
     /** 在线导入 */
     fun onImportOnline()
+
+    /** 打开筛选规则帮助 */
+    fun onHelp()
 }
 
 @Composable
@@ -173,17 +134,14 @@ fun SourceFilterRuleScreen(
     val selected = state.selected
     val listState = rememberLazyGridState()
     val scope = rememberCoroutineScope()
-    // 批量删除/单条删除/删除全部三个确认对话框的显示状态由本 Composable 持有,
-    // 替代 app 端 alert 扩展 (commonMain 无 AlertDialog 依赖)
+    // 批量删除与单条删除的确认状态由本页面持有
     var showDeleteSelectionConfirm by remember { mutableStateOf(false) }
-    var showDeleteAllConfirm by remember { mutableStateOf(false) }
     val pendingDeleteRule = remember { mutableStateOf<SourceFilterRule?>(null) }
 
     RuleManageScaffold(
         items = rules,
         itemKey = { it.id },
         onMove = { from, to -> actions.onMoveItem(from, to) },
-        emptyText = stringResource(Res.string.source_filter_rule_empty),
         listState = listState,
         titleBar = {
             AppTitleBar(
@@ -196,12 +154,7 @@ fun SourceFilterRuleScreen(
                         hint = stringResource(Res.string.search),
                     )
                 },
-                actions = {
-                    SourceFilterRuleActions(
-                        actions = actions,
-                        onRequestDeleteAll = { showDeleteAllConfirm = true },
-                    )
-                },
+                actions = { SourceFilterRuleActions(actions) },
             )
         },
         listModifier = Modifier.dragSelectable(
@@ -240,11 +193,19 @@ fun SourceFilterRuleScreen(
             )
         },
     ) { item ->
-        SourceFilterRuleItem(
-            item = item,
+        ManageRuleItem(
+            name = item.name.ifEmpty { item.pattern },
             checked = selected.contains(item.id),
-            actions = actions,
-            onDelete = { pendingDeleteRule.value = item },
+            enabled = item.enabled,
+            menuItems = listOf(
+                stringResource(Res.string.to_top) to { actions.onToTop(item) },
+                stringResource(Res.string.to_bottom) to { actions.onToBottom(item) },
+                stringResource(Res.string.delete) to { pendingDeleteRule.value = item },
+            ),
+            onToggleSelect = { actions.onToggleSelected(item, it) },
+            onToggleEnabled = { actions.onToggleEnabled(item, it) },
+            onEdit = { actions.onEditRule(item) },
+            onDragStopped = { actions.onPersistOrder() },
         )
     }
 
@@ -256,18 +217,6 @@ fun SourceFilterRuleScreen(
             message = stringResource(Res.string.sure_del),
             okButton = AlertButton(stringResource(Res.string.ok)) {
                 actions.onDeleteSelection()
-            },
-            cancelButton = AlertButton(stringResource(Res.string.cancel)) {},
-        )
-    }
-    // 删除全部确认
-    if (showDeleteAllConfirm) {
-        AppAlertDialog(
-            onDismissRequest = { showDeleteAllConfirm = false },
-            title = stringResource(Res.string.delete_all),
-            message = stringResource(Res.string.source_filter_rule_delete_all_confirm),
-            okButton = AlertButton(stringResource(Res.string.ok)) {
-                actions.onDeleteAll()
             },
             cancelButton = AlertButton(stringResource(Res.string.cancel)) {},
         )
@@ -286,19 +235,9 @@ fun SourceFilterRuleScreen(
     }
 }
 
-/**
- * 顶部右侧操作区: 新增按钮 + 溢出菜单 (本地导入/在线导入/删除全部)。
- *
- * 注: 新增用 ic_add 图标, app 端 getIdentifier 命中 R.drawable.ic_add;
- * desktop jvmMain 未注册该 key 会 fallback 到 Help 占位图标。
- *
- * @param onRequestDeleteAll 点击"删除全部"时触发, 由外层切换确认对话框显示状态
- */
+/** 顶部右侧操作区: 新增按钮 + 溢出菜单 (本地导入/在线导入/帮助)。 */
 @Composable
-private fun SourceFilterRuleActions(
-    actions: SourceFilterRuleUiActions,
-    onRequestDeleteAll: () -> Unit,
-) {
+private fun SourceFilterRuleActions(actions: SourceFilterRuleUiActions) {
     val colors = AppTheme.colors
     IconButton(onClick = { actions.onAddRule() }) {
         Icon(
@@ -308,92 +247,12 @@ private fun SourceFilterRuleActions(
         )
     }
     OverflowMenu { dismiss ->
-        DropdownMenuItem(onClick = {
-            dismiss()
-            actions.onImportLocal()
-        }) {
-            Text(stringResource(Res.string.import_local), color = colors.primaryText)
-        }
-        DropdownMenuItem(onClick = {
-            dismiss()
-            actions.onImportOnline()
-        }) {
-            Text(stringResource(Res.string.import_on_line), color = colors.primaryText)
-        }
-        DropdownMenuItem(onClick = {
-            dismiss()
-            onRequestDeleteAll()
-        }) {
-            Text(stringResource(Res.string.delete_all), color = colors.primaryText)
-        }
+        RuleImportMenuItems(
+            dismiss = dismiss,
+            onImportLocal = actions::onImportLocal,
+            onImportOnline = actions::onImportOnline,
+            onHelp = actions::onHelp,
+        )
     }
 }
 
-/**
- * 单条规则项: 复选框 + 名称(为空回退 pattern) + 启用开关 + 编辑按钮 + 更多菜单(置顶/置底/删除)。
- * 长按空白把手区触发拖拽排序 (longPressDraggableHandle 来自 reorderable 库)。
- */
-@Composable
-private fun ReorderableCollectionItemScope.SourceFilterRuleItem(
-    item: SourceFilterRule,
-    checked: Boolean,
-    actions: SourceFilterRuleUiActions,
-    onDelete: () -> Unit,
-) {
-    val colors = AppTheme.colors
-    var showMenu by remember { mutableStateOf(false) }
-    // 按压整行触发切换选中, 子按钮 (Switch/Edit/More) 自身消费点击不冒泡
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .longPressDraggableHandle(onDragStopped = { actions.onPersistOrder() })
-            .clickable { actions.onToggleSelected(item, !checked) }
-            .padding(horizontal = DesignTokens.spacingDefault, vertical = DesignTokens.spacingXs),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        AppCheckbox(
-            checked = checked,
-            onCheckedChange = { actions.onToggleSelected(item, it) },
-        )
-        Text(
-            text = item.name.ifEmpty { item.pattern },
-            color = colors.primaryText,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-        )
-        AppSwitch(
-            checked = item.enabled,
-            onCheckedChange = { actions.onToggleEnabled(item, it) },
-        )
-        Spacer(Modifier.width(DesignTokens.spacingDefault))
-        IconButton(onClick = { actions.onEditRule(item) }) {
-            Icon(
-                painter = painterResource(Res.drawable.ic_edit),
-                contentDescription = stringResource(Res.string.edit),
-                tint = colors.primaryText,
-            )
-        }
-        Box {
-            IconButton(onClick = { showMenu = true }) {
-                Icon(
-                    painter = painterResource(Res.drawable.ic_more_vert),
-                    contentDescription = stringResource(Res.string.more_menu),
-                    tint = colors.primaryText,
-                    modifier = Modifier.size(24.dp),
-                )
-            }
-            AppDropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
-                DropdownMenuItem(onClick = { showMenu = false; actions.onToTop(item) }) {
-                    Text(stringResource(Res.string.to_top), color = colors.primaryText)
-                }
-                DropdownMenuItem(onClick = { showMenu = false; actions.onToBottom(item) }) {
-                    Text(stringResource(Res.string.to_bottom), color = colors.primaryText)
-                }
-                DropdownMenuItem(onClick = { showMenu = false; onDelete() }) {
-                    Text(stringResource(Res.string.delete), color = colors.primaryText)
-                }
-            }
-        }
-    }
-}

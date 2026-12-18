@@ -40,8 +40,8 @@ fun VideoChapterGrid(
     chapters: List<BookChapter>,
     displayTitles: List<String>,
     durIndex: Int,
-    onClick: (Int) -> Unit,
-    onLongClick: ((Int) -> Unit)? = null,
+    onClick: (String) -> Unit,
+    onLongClick: ((String) -> Unit)? = null,
     countWords: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
@@ -50,8 +50,15 @@ fun VideoChapterGrid(
     // 默认只展开当前章所在分组 (目录页同语义; 无卷头时全展开), 目录刷新重置
     var collapsed by remember(chapters) { mutableStateOf(defaultCollapsedVolumes(chapters, durIndex)) }
     val display = remember(chapters, collapsed) { buildChapterDisplayList(chapters, collapsed) }
-    LaunchedEffect(display, durIndex) {
-        if (display.isEmpty()) return@LaunchedEffect
+    // 本网格点击造成的当前章变化: 被点的项本来就在眼前, 再把它滚到顶部只会把别的项拽走。
+    // 值 = 被点的章号 (点击不引起章号变化时不留标记)
+    var tappedIndex by remember { mutableStateOf(-1) }
+    // 定位只在章号或目录本身变化时触发: 折叠/展开卷头也会改 display, 但那是用户在浏览,
+    // 不得把位置拽回当前章
+    LaunchedEffect(chapters, durIndex) {
+        val tapped = durIndex == tappedIndex
+        tappedIndex = -1
+        if (tapped || display.isEmpty()) return@LaunchedEffect
         val position = display.indexOfFirst { it.index == durIndex }
         if (position >= 0) {
             gridState.scrollToItem(position)
@@ -70,8 +77,11 @@ fun VideoChapterGrid(
             VideoChapterItem(
                 title = displayTitles.getOrElse(chapter.index) { chapter.title },
                 isCurrent = chapter.index == durIndex,
-                onClick = { onClick(chapter.index) },
-                onLongClick = onLongClick?.let { cb -> { cb(chapter.index) } },
+                onClick = {
+                    if (chapter.index != durIndex) tappedIndex = chapter.index
+                    onClick(chapter.url)
+                },
+                onLongClick = onLongClick?.let { cb -> { cb(chapter.url) } },
                 onToggleVolume = if (chapter.isVolume) {
                     {
                         collapsed = if (chapter.index in collapsed) {

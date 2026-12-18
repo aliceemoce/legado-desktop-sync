@@ -63,6 +63,7 @@ import io.legado.app.ui.compose.theme.AppTheme
 import io.legado.app.ui.compose.theme.AppTheme.DesignTokens
 import io.legado.app.ui.compose.theme.TextToolbarFindReplaceEffect
 import io.legado.app.ui.widget.text.EditEntity
+import io.legado.app.utils.ignoreError
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.emptyFlow
@@ -170,9 +171,9 @@ fun BookSourceEditScreen(
     // 根节点持焦: 进入即请求焦点 (无字段持焦时键盘事件会被焦点系统直接丢弃, ESC 无响应;
     // 聚焦路径含根 handleBackKey, 持焦后 ESC/快捷键立即可用, 对照调试页进入聚焦的做法)
     val rootFocusRequester = remember { FocusRequester() }
-    LaunchedEffect(Unit) { runCatching { rootFocusRequester.requestFocus() } }
+    LaunchedEffect(Unit) { ignoreError { rootFocusRequester.requestFocus() } }
     LaunchedEffect(requestFocusSignal) {
-        requestFocusSignal.collect { runCatching { rootFocusRequester.requestFocus() } }
+        requestFocusSignal.collect { ignoreError { rootFocusRequester.requestFocus() } }
     }
     // 屏幕级文本变化观察器 (对齐 rememberCodeEditorState 的观察语义): 本屏编辑器经 fieldEditors
     // 普通 map 创建 (editorOf 非 @Composable, 不走 rememberCodeEditorState), 若只挂字段级
@@ -396,13 +397,13 @@ private fun HeaderRow1(state: BookSourceEditState, callbacks: BookSourceEditCall
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Row(
-            Modifier.padding(horizontal = DesignTokens.spacingMd, vertical = DesignTokens.spacingDefault),
+            Modifier.padding(DesignTokens.spacingXs),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 stringResource(Res.string.book_type),
                 color = colors.primaryText,
-                modifier = Modifier.padding(end = DesignTokens.spacingDefault),
+                modifier = Modifier.padding(end = DesignTokens.spacingXs),
             )
             DropdownBox(
                 options = stringArrayResource(Res.array.book_type),
@@ -424,7 +425,6 @@ private fun HeaderRow1(state: BookSourceEditState, callbacks: BookSourceEditCall
             onChange = callbacks.onEnableDangerousApiClick,
             enabled = state.ruleEditable,
         )
-        HeaderCheckBox("enable_review", state.enabledReview, onChange = callbacks.onEnabledReviewChange, enabled = state.ruleEditable)
     }
 }
 
@@ -437,15 +437,16 @@ private fun HeaderRow2(state: BookSourceEditState, callbacks: BookSourceEditCall
             .horizontalScroll(rememberScrollState()),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        HeaderCheckBox("enable_review", state.enabledReview, onChange = callbacks.onEnabledReviewChange, enabled = state.ruleEditable)
         HeaderCheckBox("discovery", state.enabledExplore, onChange = callbacks.onEnabledExploreChange)
         Row(
-            Modifier.padding(vertical = DesignTokens.spacingDefault),
+            Modifier.padding(DesignTokens.spacingXs),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 stringResource(Res.string.explore_style),
                 color = colors.primaryText,
-                modifier = Modifier.padding(end = DesignTokens.spacingDefault),
+                modifier = Modifier.padding(end = DesignTokens.spacingXs),
             )
             DropdownBox(
                 options = stringArrayResource(Res.array.explore_item_style),
@@ -454,13 +455,13 @@ private fun HeaderRow2(state: BookSourceEditState, callbacks: BookSourceEditCall
             )
         }
         Row(
-            Modifier.padding(vertical = DesignTokens.spacingDefault),
+            Modifier.padding(DesignTokens.spacingXs),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 stringResource(Res.string.explore_cols),
                 color = colors.primaryText,
-                modifier = Modifier.padding(end = DesignTokens.spacingDefault),
+                modifier = Modifier.padding(end = DesignTokens.spacingXs),
             )
             DropdownBox(
                 options = remember { (0..6).map { it.toString() } },
@@ -481,7 +482,7 @@ private fun HeaderCheckBox(
     Row(
         Modifier
             .clickable(enabled = enabled) { onChange(!checked) }
-            .padding(horizontal = DesignTokens.spacingMd, vertical = DesignTokens.spacingDefault),
+            .padding(DesignTokens.spacingXs),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         AppCheckbox(checked = checked, onCheckedChange = null)

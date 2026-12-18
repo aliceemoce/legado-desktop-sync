@@ -25,12 +25,14 @@ import io.legado.app.help.source.SourceDebugLoggers
 import io.legado.app.help.source.SourceVerificationHelpShared
 import io.legado.app.help.toast.Toasters
 import io.legado.app.help.ui.OpenUrlProviders
+import io.legado.app.help.ui.OpenVideoPlayerProviders
 import io.legado.app.model.analyzeRule.AnalyzeUrlFactories
 import io.legado.app.model.analyzeRule.QueryTTF
 import io.legado.app.model.script.jsContext
 import io.legado.app.model.script.jsContextOrNull
 import io.legado.app.ui.root.AppNavigatorProviders
 import io.legado.app.ui.root.AppOverlay
+import io.legado.app.ui.root.VideoPlayTarget
 import io.legado.app.utils.Base64Lenient
 import io.legado.app.utils.EncoderUtils
 import io.legado.app.utils.EncodingDetect
@@ -41,6 +43,7 @@ import io.legado.app.utils.MD5Utils
 import io.legado.app.utils.StringUtils
 import io.legado.app.utils.fromJsonObject
 import io.legado.app.utils.getUrlSuffix
+import io.legado.app.utils.hasPlayableScheme
 import io.legado.app.utils.isAbsUrl
 import io.legado.app.utils.mapAsync
 import io.legado.app.utils.postEvent
@@ -522,7 +525,7 @@ interface JsExtensionsCommon {
     /**
      * js实现重定向拦截,网络访问get
      *
-     * (sslContext 入参经 [JsExtensionsPlatform.unsafeSslContext] 门面, native 端为 null 不走 unsafe SSL)
+     * (SSL 配置兼容入口返回 null 时,各平台使用默认信任库)
      */
     fun get(urlStr: String, headers: Map<String, String>): Connection.Response {
         val requestHeaders = if (getSource()?.enabledCookieJar == true) {
@@ -656,7 +659,7 @@ interface JsExtensionsCommon {
      */
     fun androidId() = AppConst.androidId
 
-    //****************** P1: UI 反馈 (toast/longToast/getWebViewUA/openUrl, 走 Providers) ******************
+    //****************** P1: UI 反馈 (toast/longToast/getWebViewUA/openUrl/openVideoPlayer, 走 Providers) ******************
 
     /**
      * 弹窗提示 (走 [Toasters], 由宿主端注册)
@@ -679,20 +682,22 @@ interface JsExtensionsCommon {
      *
      * 完整文本存 [IntentData] (one-shot), payload 只带 key, 避免超长文本进
      * Overlay 快照序列化; 对话框内容只显示文本前面一截 (超长截断), 确认后
-     * 取完整文本写入剪贴板。前台无界面 (AppNavigator 未注册) 时静默忽略。
+     * 取完整文本写入剪贴板。无宿主/宿主已销毁时静默忽略。
      */
     fun copy(text: Any?) {
         jsContext.ensureActive()
-        val navigator = AppNavigatorProviders.getOrNull() ?: return
+        AppNavigatorProviders.getOrNull() ?: return
         val textStr = text?.toString() ?: ""
         // 复用 IntentData 临时大数据容器 (one-shot, 对话框取走即删)
-        IntentData.put(COPY_CONFIRM_KEY, textStr)
-        navigator.showOverlay(
-            AppOverlay.Dialog(
-                key = COPY_CONFIRM_OVERLAY_KEY,
-                payload = COPY_CONFIRM_KEY,
+        AppNavigatorProviders.dispatch {
+            IntentData.put(COPY_CONFIRM_KEY, textStr)
+            showOverlay(
+                AppOverlay.Dialog(
+                    key = COPY_CONFIRM_OVERLAY_KEY,
+                    payload = COPY_CONFIRM_KEY,
+                )
             )
-        )
+        }
     }
 
     /**
@@ -722,6 +727,51 @@ interface JsExtensionsCommon {
 
     fun openUrl(url: String) {
         openUrl(url, null)
+    }
+
+    /**
+     * 打开内置视频播放器
+     * @param url 视频播放链接
+     * @param title 视频的标题
+     */
+    fun openVideoPlayer(url: String, title: String) {
+        openVideoPlayer(url, title, false)
+    }
+
+    /**
+     * 打开内置视频播放器
+     *
+     * 直链播放不查询书籍/书源数据库、不拉目录、不保存进度。
+     * 地址由 AnalyzeUrl 解析为实际地址与最终请求头，包含当前书源的请求头。
+     *
+     * @param url 视频播放链接 (legado url 规则串)
+     * @param title 视频的标题
+     * @param isFloat 是否悬浮窗打开 (Android/iOS/鸿蒙进现有系统小窗, desktop 忽略小窗意图,
+     *   普通现有窗口播放)
+     */
+    fun openVideoPlayer(url: String, title: String, isFloat: Boolean) {
+        // 无宿主完全静默失效: 不等待、不排队补开
+        val provider = OpenVideoPlayerProviders.getOrNull() ?: return
+        require(url.isNotBlank()) { "openVideoPlayer parameter url cannot be blank" }
+        require(url.length < 64 * 1024) { "openVideoPlayer parameter url too long" }
+        jsContext.ensureActive()
+        val (mediaUrl, headers) = AnalyzeUrlFactories.create(
+            url,
+            source = getSource(),
+            coroutineContext = jsContext.coroutineContext ?: EmptyCoroutineContext,
+            hasLoginHeader = true
+        ).resolveMedia()
+        require(mediaUrl.hasPlayableScheme()) {
+            "openVideoPlayer 解析结果不是可播地址 (http/https/file/content): $mediaUrl"
+        }
+        provider.openVideoPlayer(
+            VideoPlayTarget.Direct(
+                url = mediaUrl,
+                headers = headers,
+                title = title
+            ),
+            isFloat
+        )
     }
 
     //****************** P1: 字体反混淆 (queryTTF / replaceFont) ******************//
@@ -863,7 +913,7 @@ interface JsExtensionsCommon {
         return key?.let { provider.getKey(tag, it) } ?: provider.getCookie(tag)
     }
 
-    //****************** P1 压缩文件读取 (走 ArchiveProviders, 跨端) ******************//
+    //****************** ZIP 文件读取 ******************//
 
     /**
      * 获取网络zip文件里面的数据
@@ -883,71 +933,12 @@ interface JsExtensionsCommon {
     }
 
     /**
-     * 获取网络Rar文件里面的数据
-     * @param url Rar文件的链接或十六进制字符串
-     * @param path 所需获取文件在Rar内的路径
-     * @return Rar指定文件的数据
-     */
-    fun getRarStringContent(url: String, path: String): String {
-        val byteArray = getRarByteArrayContent(url, path) ?: return ""
-        val charsetName = EncodingDetect.getEncode(byteArray)
-        return JsExtensionsPlatform.bytesToStr(byteArray, charsetName)
-    }
-
-    fun getRarStringContent(url: String, path: String, charsetName: String): String {
-        val byteArray = getRarByteArrayContent(url, path) ?: return ""
-        return JsExtensionsPlatform.bytesToStr(byteArray, charsetName)
-    }
-
-    /**
-     * 获取网络7zip文件里面的数据
-     * @param url 7zip文件的链接或十六进制字符串
-     * @param path 所需获取文件在7zip内的路径
-     * @return 7zip指定文件的数据
-     */
-    fun get7zStringContent(url: String, path: String): String {
-        val byteArray = get7zByteArrayContent(url, path) ?: return ""
-        val charsetName = EncodingDetect.getEncode(byteArray)
-        return JsExtensionsPlatform.bytesToStr(byteArray, charsetName)
-    }
-
-    fun get7zStringContent(url: String, path: String, charsetName: String): String {
-        val byteArray = get7zByteArrayContent(url, path) ?: return ""
-        return JsExtensionsPlatform.bytesToStr(byteArray, charsetName)
-    }
-
-    /**
-     * 获取网络zip文件里面的数据 (统一走 ArchiveProviders, zip 不特殊化)
-     * @param url zip文件的链接或十六进制字符串
-     * @param path 所需获取文件在zip内的路径
-     * @return zip指定文件的数据
-     *
-     * 与原 app 端差异 (2026-08-06 对照确认): 原版用 ZipInputStream 逐条目线性扫描且
-     * while 条件与循环尾双重推进 nextEntry, 奇数位条目永远匹配不到 (原版 bug);
-     * 本实现经 [ArchiveProviders] 走索引解析 (RemoteZipCore ensureMeta 精确匹配),
-     * 为修复版, 保持现状。
+     * 获取网络 ZIP 文件里面的数据。
+     * @param url ZIP 文件的链接或十六进制字符串
+     * @param path 所需获取文件在 ZIP 内的路径
+     * @return ZIP 指定文件的数据
      */
     fun getZipByteArrayContent(url: String, path: String): ByteArray? {
-        return ArchiveProviders.get().getByteArrayContent(resolveBytes(url), path)
-    }
-
-    /**
-     * 获取网络Rar文件里面的数据
-     * @param url Rar文件的链接或十六进制字符串
-     * @param path 所需获取文件在Rar内的路径
-     * @return Rar指定文件的数据
-     */
-    fun getRarByteArrayContent(url: String, path: String): ByteArray? {
-        return ArchiveProviders.get().getByteArrayContent(resolveBytes(url), path)
-    }
-
-    /**
-     * 获取网络7zip文件里面的数据
-     * @param url 7zip文件的链接或十六进制字符串
-     * @param path 所需获取文件在7zip内的路径
-     * @return 7zip指定文件的数据
-     */
-    fun get7zByteArrayContent(url: String, path: String): ByteArray? {
         return ArchiveProviders.get().getByteArrayContent(resolveBytes(url), path)
     }
 
@@ -1127,36 +1118,16 @@ interface JsExtensionsCommon {
     }
 
     /**
-     * js实现7Zip压缩文件解压
-     * @param zipPath 相对路径
-     * @return 相对路径
-     */
-    fun un7zFile(zipPath: String): String {
-        return unArchiveFile(zipPath)
-    }
-
-    /**
-     * js实现Rar压缩文件解压
-     * @param zipPath 相对路径
-     * @return 相对路径
-     */
-    fun unrarFile(zipPath: String): String {
-        return unArchiveFile(zipPath)
-    }
-
-    /**
-     * js实现压缩文件解压 (走 ArchiveProviders, 跨端)
-     * @param zipPath 相对路径
-     * @return 解压临时目录相对路径
+     * 解压 ZIP 文件。
+     * @param zipPath 缓存中的 ZIP 相对路径
+     * @return 解压目录相对于缓存根的路径
      */
     fun unArchiveFile(zipPath: String): String {
         if (zipPath.isEmpty()) return ""
         val absPath = FileUtilsCommon.resolveCachePath(zipPath)
-        val archiveProvider = ArchiveProviders.get()
-        archiveProvider.deCompress(absPath)
-        // basename 提取: 兼容 '/' 与 '\' 分隔符, 与原 File.name 行为一致
-        val name = absPath.substringAfterLast('/').substringAfterLast('\\')
-        return FileUtilsCommon.getPath(archiveProvider.tempFolderName, MD5Utils.md5Encode16(name))
+        val directory = ArchiveProviders.get().deCompress(absPath).directory.replace('\\', '/')
+        val cachePath = FileUtilsCommon.getCachePath().replace('\\', '/').trimEnd('/')
+        return directory.removePrefix("$cachePath/")
     }
 
     /**

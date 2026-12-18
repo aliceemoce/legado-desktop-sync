@@ -5,9 +5,11 @@ import android.content.Intent
 import io.legado.app.App
 import io.legado.app.constant.AppLog
 import io.legado.app.constant.IntentAction
+import io.legado.app.constant.PreferKey
 import io.legado.app.data.appDb
 import io.legado.app.data.entities.HttpTTS
 import io.legado.app.help.config.AppConfig
+import io.legado.app.help.config.PreferenceProviders
 import io.legado.app.service.BaseReadAloudService
 import io.legado.app.service.HttpReadAloudService
 import io.legado.app.service.TTSReadAloudService
@@ -59,6 +61,13 @@ object ReadAloud {
         pageIndex: Int = ActiveReadBookRegistry.current?.durPageIndexValue ?: 0,
         startPos: Int = 0
     ) {
+        // play=true 的起播请求即记账"最近媒体播放" (页面按钮/无头起播/翻页续读的共同入口):
+        // 引擎在请求之后失败仍保留该书, 后续按键可重试
+        if (play) {
+            ActiveReadBookRegistry.current?.bookValue?.bookUrl?.takeIf { it.isNotEmpty() }?.let {
+                PreferenceProviders.get().putString(PreferKey.lastMediaPlayBookUrl, it)
+            }
+        }
         val intent = Intent(context, aloudClass).apply {
             action = IntentAction.play
             putExtra("play", play)

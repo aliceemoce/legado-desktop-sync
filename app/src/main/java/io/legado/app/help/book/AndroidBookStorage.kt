@@ -31,6 +31,17 @@ object AndroidBookStorage : BookStorage {
     override fun getChapterFiles(book: Book): List<String> =
         BookHelp.getChapterFiles(book).toList()
 
+    /** 该书章节缓存目录真实路径, 委托 [BookHelp.getCacheDirectory]。 */
+    override fun getCacheDirectory(book: Book): String = BookHelp.getCacheDirectory(book)
+
+    /** 缓存文件的 `file://` 引用, 委托 [BookHelp.getCacheFileUri]。 */
+    override fun getCacheFileUri(book: Book, fileName: String): String =
+        BookHelp.getCacheFileUri(book, fileName)
+
+    /** 同目录重命名缓存文件, 委托 [BookHelp.renameCacheFile]。 */
+    override fun renameCacheFile(book: Book, oldFileName: String, newFileName: String): Boolean =
+        BookHelp.renameCacheFile(book, oldFileName, newFileName)
+
     /** 缓存目录下按文件名判断存在性, 委托 [BookHelp.getCacheFile] (直查文件系统, 不走 getChapterFiles 短路)。 */
     override fun hasCacheFile(book: Book, fileName: String): Boolean =
         BookHelp.getCacheFile(book, fileName).exists()
@@ -56,10 +67,6 @@ object AndroidBookStorage : BookStorage {
         BookHelp.saveText(book, chapter, text)
     }
 
-    /** 读取章节正文, 委托 [BookHelp.getContent]。 */
-    override fun getContent(book: Book, chapter: BookChapter): String? =
-        BookHelp.getContent(book, chapter)
-
     /**
      * 删除该书所有章节缓存文件 (整本书缓存目录)。
      *
@@ -76,10 +83,6 @@ object AndroidBookStorage : BookStorage {
     override fun delContent(book: Book, chapter: BookChapter) {
         BookHelp.delContent(book, chapter)
     }
-
-    /** 检测指定章节是否已缓存, 委托 [BookHelp.hasContent]。 */
-    override fun hasContent(book: Book, chapter: BookChapter): Boolean =
-        BookHelp.hasContent(book, chapter)
 
     /** 清空所有书的章节缓存 (整个 book_cache 目录), 委托 [BookHelp.clearCache]。 */
     override fun clearCache() {

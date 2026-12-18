@@ -1,6 +1,5 @@
 package io.legado.app.ui.bookshelf
 
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -579,8 +578,6 @@ fun BookshelfActions(callbacks: BookshelfActionsCallbacks) {
         )
     }
     OverflowMenu { dismiss ->
-        // 刷新: 等价下拉刷新 (onRefresh), 无下拉手势的端 (如桌面) 走此入口
-        ShelfMenuItem("refresh") { dismiss(); callbacks.onRefresh() }
         ShelfMenuItem("force_refresh_book") { dismiss(); callbacks.onRefreshShelf() }
         ShelfMenuItem("book_local") { dismiss(); callbacks.onAddLocalBook() }
         ShelfMenuItem("add_remote_book") { dismiss(); callbacks.onAddRemoteBook() }
@@ -595,8 +592,6 @@ fun BookshelfActions(callbacks: BookshelfActionsCallbacks) {
 /** 书架顶栏动作回调集合 (替代 app 端 BaseBookshelfState 的菜单动作方法) */
 data class BookshelfActionsCallbacks(
     val onOpenSearch: () -> Unit = {},
-    /** 刷新 (等价下拉刷新 onRefresh, 无下拉手势的端走菜单入口) */
-    val onRefresh: () -> Unit = {},
     val onRefreshShelf: () -> Unit = {},
     val onAddLocalBook: () -> Unit = {},
     val onAddRemoteBook: () -> Unit = {},
@@ -831,12 +826,14 @@ fun ShelfLastUpdateText(time: Long, timeTick: State<Int>) {
  *
  * 对照原版 `iv_in_bookshelf` (item_bookshelf_grid / item_explore_video): 尺寸由调用方给
  * (网格档随封面宽度等比 0.22, 视频档固定 30dp), 由调用方贴在封面左上角。
+ * 条目内着色为主题色。
  */
 @Composable
 fun BookshelfBadge(modifier: Modifier = Modifier) {
-    Image(
+    Icon(
         painter = painterResource(Res.drawable.ic_bookmark),
         contentDescription = null,
+        tint = AppTheme.colors.accent,
         modifier = modifier,
     )
 }

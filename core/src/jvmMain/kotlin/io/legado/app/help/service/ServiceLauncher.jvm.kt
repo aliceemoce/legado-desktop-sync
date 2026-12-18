@@ -8,6 +8,7 @@ import io.legado.app.help.file.desktopAppRootDir
 import io.legado.app.help.notification.NotificationProgresses
 import io.legado.app.help.toast.Toasters
 import io.legado.app.model.CacheBookShared
+import io.legado.app.utils.ignoreError
 import io.legado.app.utils.openFileWithSystem
 import io.legado.app.utils.postEvent
 import kotlinx.coroutines.CoroutineScope
@@ -50,11 +51,16 @@ class DesktopServiceLauncher(
     private val scope: CoroutineScope,
 ) : ServiceLauncher {
 
-    override fun startCacheBookService(bookUrl: String, start: Int, end: Int) {
+    override fun startCacheBookService(
+        bookUrl: String,
+        start: Int,
+        end: Int,
+        expectedOrigin: String,
+    ) {
         // 接入已下沉的 CacheBookShared: 创建模型 + 入队 + 把处理 job 跑到结束
         // (对照 app 端 CacheBookService.addDownloadData + download)
         scope.launch {
-            CacheBookShared.enqueueDownload(bookUrl, start, end)
+            CacheBookShared.enqueueDownload(bookUrl, start, end, expectedOrigin)
             // 取不到书 (不在书架/已删/无书源) 或目录保障失败时池为空, 本行让 job 立即结束: 与原版
             // addDownloadData 的 onFinally 无条件 download() (内部 startProcessJob 返回后 stopSelf)
             // 一致 —— "服务起来了但没有可入队的书" 同样以调度 job 结束收尾, 不留悬空会话
@@ -105,10 +111,10 @@ object DesktopUpdateBookCallback : UpdateBookCallback {
 
     override fun onProgressUpdate(active: Boolean, title: String, content: String, count: Int, total: Int) {
         if (!active) {
-            runCatching { NotificationProgresses.get().cancel(NotificationId.UpdateBookService) }
+            ignoreError { NotificationProgresses.get().cancel(NotificationId.UpdateBookService) }
             return
         }
-        runCatching {
+        ignoreError {
             NotificationProgresses.get().showProgress(
                 NotificationId.UpdateBookService, title, content, count, total,
             )
@@ -116,19 +122,19 @@ object DesktopUpdateBookCallback : UpdateBookCallback {
     }
 
     override fun onProgressCancel() {
-        runCatching { NotificationProgresses.get().cancel(NotificationId.UpdateBookService) }
+        ignoreError { NotificationProgresses.get().cancel(NotificationId.UpdateBookService) }
     }
 
     override fun toastForceRefreshBusy() {
-        runCatching { Toasters.get().toast("正在刷新中, 请稍后再试") }
+        ignoreError { Toasters.get().toast("正在刷新中, 请稍后再试") }
     }
 
     override fun toastForceRefreshStart(count: Int) {
-        runCatching { Toasters.get().toast("开始强制刷新 $count 本") }
+        ignoreError { Toasters.get().toast("开始强制刷新 $count 本") }
     }
 
     override fun toastForceRefreshDone() {
-        runCatching { Toasters.get().toast("刷新完成") }
+        ignoreError { Toasters.get().toast("刷新完成") }
     }
 }
 

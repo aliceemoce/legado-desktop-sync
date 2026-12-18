@@ -20,8 +20,10 @@ import io.legado.app.exception.SecurityException
 import io.legado.app.help.coroutine.IoDispatcher
 import io.legado.app.help.http.cookieJarHeader
 import io.legado.app.help.media.AvPlayerBufferingObserver
+import io.legado.app.help.media.AvPictureInPicturePossibleObserver
 import io.legado.app.help.media.AvPlayerItemStatusObserver
 import io.legado.app.help.media.maxLoadedTimeRangeEndMs
+import io.legado.app.help.toast.Toasters
 import io.legado.app.ui.IosStatusBarHiddenKey
 import io.legado.app.ui.IosStatusBarHiddenNotification
 import io.legado.app.ui.appSupportedOrientationMask
@@ -30,6 +32,7 @@ import io.legado.app.ui.requestSceneOrientation
 import io.legado.app.utils.IosSecurityScopedStorage
 import io.legado.app.utils.canonicalizeUri
 import io.legado.app.utils.hasPlayableScheme
+import io.legado.app.utils.ignoreError
 import io.legado.app.ui.toLocalFilePath
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -102,26 +105,62 @@ object IosVideoPlayPlatformProvider : VideoPlayPlatformProvider {
     /** 画中画真实态 (AVPictureInPictureControllerDelegate 回调驱动, Compose 可观察)。 */
     internal var pipActive: Boolean by mutableStateOf(false)
 
-    /** 当前页面渲染面创建的画中画控制器 (单视频页, 以最新写入者为准)。 */
-    internal var pipController: AVPictureInPictureController? = null
-
     /**
-     * 当前小窗请求的结算回调 (进入成功/失败的结果送达时调用并作废); null = 没有请求在飞。
-     *
-     * 启动完成、启动失败、退出小窗三个 delegate 回调都送到这里: 请求期不能按平台态取值变化
-     * 结束 —— 启动失败时 [pipActive] 与请求前同值, 取值不变就永远等不到结束信号。
+     * 一个渲染面的画中画绑定: 自己的 layer、PiP 控制器、delegate、KVO 观察器与结算槽,
+     * 由所属控制器直接持有 (无需按 native 身份反查归属表)。
      */
-    private var pipRequestSettled: (() -> Unit)? = null
+    internal class IosPipBinding(
+        val view: PlayerLayerView,
+        val pipController: AVPictureInPictureController?,
+    ) {
+        /** 系统真实可起态 (KVO pictureInPicturePossible, 进入可行性以它为准)。 */
+        var possible: Boolean by mutableStateOf(false)
 
-    /** 把画中画回调送来的结果结算给共享层 (无请求在飞时是 no-op)。 */
-    internal fun settlePipRequest() {
-        val settled = pipRequestSettled ?: return
-        pipRequestSettled = null
-        settled()
+        /** 本绑定当前小窗请求的结算回调; null = 没有请求在飞。 */
+        var settle: (() -> Unit)? = null
+
+        /** 可起态观察器 (渲染面挂载期有效, 卸载即停)。 */
+        var possibleObserver: AvPictureInPicturePossibleObserver? = null
+
+        /** delegate 系统侧弱引用, 由本绑定强持到必要终态 (didStart/didStop/failed)。 */
+        var delegate: IosPipDelegate? = null
     }
 
-    /** 当前渲染面视图 (手势层读画面宽高比用它; 渲染面离开组合时置空)。 */
-    private var playerLayerView: PlayerLayerView? = null
+    /** 系统当前真实在窗的绑定 (didStart 记录; 旧绑定迟到回调不改当前窗口态)。 */
+    private var activeBinding: IosPipBinding? by mutableStateOf(null)
+
+    /** 在飞/在窗绑定的强持有 (移除渲染面不截断真实在飞/在窗生命周期), 终态释放。 */
+    private var pipStrong: IosPipBinding? = null
+
+    internal fun onPipPossibleChanged(binding: IosPipBinding, possible: Boolean) {
+        binding.possible = possible
+    }
+
+    /** didStart: 记录在窗绑定并翻真实态, 结算本绑定自己的请求。 */
+    private fun onPipDidStart(binding: IosPipBinding) {
+        activeBinding = binding
+        pipActive = true
+        settlePipRequest(binding)
+    }
+
+    /**
+     * didStop/failedToStart: 只结束本绑定 (旧绑定迟到回调不动当前 PiP);
+     * 终态释放强持有 (delegate 须存活到收到终态回调)。
+     */
+    private fun onPipDidStopOrFailed(binding: IosPipBinding) {
+        if (activeBinding === binding) {
+            activeBinding = null
+            pipActive = false
+        }
+        settlePipRequest(binding)
+        if (pipStrong === binding) pipStrong = null
+    }
+
+    private fun settlePipRequest(binding: IosPipBinding) {
+        val settled = binding.settle ?: return
+        binding.settle = null
+        settled()
+    }
 
     override fun createController(
         screenModel: VideoPlayScreenModel,
@@ -151,22 +190,41 @@ object IosVideoPlayPlatformProvider : VideoPlayPlatformProvider {
         // 纯画面渲染面: 自管 AVPlayerLayer (系统画中画必须持有一个稳定的 AVPlayerLayer 引用,
         // AVPlayerViewController 的 view 层类型系统不承诺能转出 playerLayer)
         val playerLayerView = remember { PlayerLayerView(CGRectMake(0.0, 0.0, 100.0, 100.0)) }
-        // 画中画控制器: delegate 系统侧是弱引用, 必须由本组合强持有;
-        // canStartPictureInPictureAutomaticallyFromInline 保持默认 false, 画中画只走控制栏手动入口
-        val pipDelegate = remember { IosPipDelegate() }
-        val pipController = remember {
-            AVPictureInPictureController(playerLayer = playerLayerView.playerLayer).apply {
-                delegate = pipDelegate
+        // 画中画: 创建 AVPictureInPictureController 前先判系统支持 (官方 Adopting PiP custom
+        // player 的创建前置条件); 不支持的设备普通渲染照常, PiP 请求走拒绝反馈。
+        // delegate 系统侧是弱引用, 必须由本组合强持有; canStartPictureInPictureAutomaticallyFromInline
+        // 保持默认 false, 画中画只走手动/自动显式入口
+        val pipSupported = AVPictureInPictureController.isPictureInPictureSupported()
+        val pipBinding = remember(pipSupported, iosController, playerLayerView) {
+            val delegate = if (pipSupported) IosPipDelegate() else null
+            val pip = if (pipSupported) {
+                AVPictureInPictureController(playerLayer = playerLayerView.playerLayer)
+            } else {
+                null
+            }
+            IosPipBinding(playerLayerView, pip).also { binding ->
+                binding.delegate = delegate
+                delegate?.binding = binding
+                pip?.delegate = delegate
             }
         }
-        DisposableEffect(pipController) {
-            this@IosVideoPlayPlatformProvider.pipController = pipController
-            onDispose { this@IosVideoPlayPlatformProvider.pipController = null }
-        }
-        // 渲染面引用: 手势层读画面宽高比靠它; 离开组合后置空
-        DisposableEffect(playerLayerView) {
-            this@IosVideoPlayPlatformProvider.playerLayerView = playerLayerView
-            onDispose { this@IosVideoPlayPlatformProvider.playerLayerView = null }
+        DisposableEffect(iosController, pipBinding) {
+            iosController.pipBinding = pipBinding
+            val pip = pipBinding.pipController
+            if (pip != null) {
+                // 系统真实可起态观察 (Initial 即回当前值; KVO 键路径仅支持设备上存在);
+                // 回调直接到所属绑定, 旧组合迟到回调不写新绑定
+                val possibleObserver =
+                    AvPictureInPicturePossibleObserver(pip) { possible ->
+                        IosVideoPlayPlatformProvider.onPipPossibleChanged(pipBinding, possible)
+                    }.also { pipBinding.possibleObserver = it }
+                possibleObserver.start()
+            }
+            onDispose {
+                pipBinding.possibleObserver?.dispose()
+                pipBinding.possibleObserver = null
+                if (iosController.pipBinding === pipBinding) iosController.pipBinding = null
+            }
         }
 
         // 画面缩放: 手势层只写共享状态, 这里施加到 AVPlayerLayer —— UIKitView 是原生视图混排,
@@ -257,24 +315,68 @@ object IosVideoPlayPlatformProvider : VideoPlayPlatformProvider {
     @Composable
     override fun rememberSystemFullScreen(): Boolean? = null
 
-    /** 系统不支持画中画 (老机型) 返回 null, 控制栏不渲染画中画钮。 */
+    /**
+     * 画中画真实态: 按在窗 native 所对应的逻辑面归属判定 —— 别的视频在窗不算本面在窗。
+     * 系统不支持返回 null (控制栏不渲染画中画钮); controller 为 null 时退回端整体态。
+     */
     @Composable
-    override fun rememberIsInPictureInPicture(): Boolean? =
-        if (AVPictureInPictureController.isPictureInPictureSupported()) pipActive else null
+    override fun rememberIsInPictureInPicture(controller: VideoPlayerController?): Boolean? {
+        if (!AVPictureInPictureController.isPictureInPictureSupported()) return null
+        if (controller == null) return pipActive
+        val active = activeBinding ?: return false
+        return pipActive && (controller as? IosVideoPlayerController)?.pipBinding === active
+    }
+
+    override val participatesInPictureInPicture: Boolean get() = true
+
+    /**
+     * 进入可行性以本面 KVO pictureInPicturePossible 为准 (多页压栈各面独立)。
+     * 系统不支持返回 null: 不在本处堵死自动入口, 无能力设备由实际 enterPictureInPicture 拒绝并反馈。
+     */
+    @Composable
+    override fun rememberPictureInPictureStartable(controller: VideoPlayerController?): Boolean? =
+        if (AVPictureInPictureController.isPictureInPictureSupported()) {
+            (controller as? IosVideoPlayerController)?.pipBinding?.possible ?: false
+        } else {
+            null
+        }
 
     override fun enterPictureInPicture(
         controller: VideoPlayerController?,
         onSettled: () -> Unit,
     ): Boolean {
+        // 系统不支持 (老机型): 普通渲染不受影响, 请求直接拒绝并反馈
+        if (!AVPictureInPictureController.isPictureInPictureSupported()) {
+            AppLog.put("iOS 画中画请求被拒: 系统不支持画中画")
+            Toasters.get().toast("设备不支持画中画")
+            return false
+        }
+        // 只取本 controller 自己绑定的 PiP 对象 (多页压栈各面独立)
+        val binding = (controller as? IosVideoPlayerController)?.pipBinding
+        val pip = binding?.pipController
+        if (binding == null || pip == null) {
+            AppLog.put("iOS 画中画请求被拒: 视频画面未就绪")
+            Toasters.get().toast("画中画不可用: 视频画面未就绪")
+            return false
+        }
+        if (pip.isPictureInPictureActive()) {
+            // 已在系统小窗: 请求目标已达成, 不再调用 start (旧窗口退出后也不重开)
+            onSettled()
+            return false
+        }
         // 小窗要完整画面: 先同步把层变换复位再启动 —— 只改状态得等下一帧落层, 系统可能
         // 已把放大裁剪的首帧抽进小窗
-        playerLayerView?.applyZoom(1.0, 0.0, 0.0)
-        // 渲染面未就绪 (无小窗控制器) 时没有可放的小窗
-        val pip = pipController ?: return false
+        binding.view.applyZoom(1.0, 0.0, 0.0)
         // layer 尚无可显示画面时 start 会被系统拒 (走 delegate failedToStart 回滚并落日志),
         // 先判可起性回 false: 共享层据此结束请求期, 页面回常规渲染
-        if (!pip.pictureInPicturePossible) return false
-        pipRequestSettled = onSettled
+        if (!pip.pictureInPicturePossible) {
+            AppLog.put("iOS 画中画请求被拒: 系统当前不可进入画中画")
+            Toasters.get().toast("画中画当前不可用")
+            return false
+        }
+        binding.settle = onSettled
+        // 强持到终态: delegate 系统侧弱引用, 移除渲染面不影响已发起请求的结算与真实态
+        pipStrong = binding
         pip.startPictureInPicture()
         return true
     }
@@ -330,6 +432,31 @@ object IosVideoPlayPlatformProvider : VideoPlayPlatformProvider {
             userInfo = mapOf(IosStatusBarHiddenKey to hidden),
         )
     }
+
+    /**
+     * 画中画生命周期回调: 直接结算它所属的绑定 (不按 native 身份反查别的绑定);
+     * 系统侧 delegate 弱引用, 由绑定强持到必要终态。
+     */
+    internal class IosPipDelegate : NSObject(), AVPictureInPictureControllerDelegateProtocol {
+        var binding: IosPipBinding? = null
+
+        override fun pictureInPictureControllerDidStartPictureInPicture(pictureInPictureController: AVPictureInPictureController) {
+            binding?.let { IosVideoPlayPlatformProvider.onPipDidStart(it) }
+        }
+
+        override fun pictureInPictureControllerDidStopPictureInPicture(pictureInPictureController: AVPictureInPictureController) {
+            binding?.let { IosVideoPlayPlatformProvider.onPipDidStopOrFailed(it) }
+        }
+
+        override fun pictureInPictureController(
+            pictureInPictureController: AVPictureInPictureController,
+            failedToStartPictureInPictureWithError: NSError,
+        ) {
+            binding?.let { IosVideoPlayPlatformProvider.onPipDidStopOrFailed(it) }
+            AppLog.put("iOS 画中画启动失败: ${failedToStartPictureInPictureWithError.localizedDescription}")
+            Toasters.get().toast("画中画启动失败")
+        }
+    }
 }
 
 /**
@@ -346,6 +473,9 @@ class IosVideoPlayerController(
     private val screenModel: VideoPlayScreenModel,
     private val onPlaybackEnded: () -> Unit,
 ) : VideoPlayerController {
+
+    /** 本控制器渲染面自己的画中画绑定 (无渲染面/PiP 不支持时为 null)。 */
+    internal var pipBinding: IosVideoPlayPlatformProvider.IosPipBinding? = null
 
     var player: AVPlayer? = null
         private set
@@ -411,9 +541,10 @@ class IosVideoPlayerController(
         // (不直接调 resolveMedia: 它内部的 setCookie 会在组合期同步读库)
         val realHeaders = headers.filterKeys { key -> key != cookieJarHeader }
         if (url == loadedUrl && realHeaders == loadedHeaders) return
-        // 换源前记下用户意图: 首次装载 (守卫为空) 与出错重试后的重新装载照旧播,
-        // 暂停态换源 (如切清晰度) 不得被强制恢复播放
-        val keepPlaying = loadedUrl == null || playWhenReady
+        // 起播语义由共享层随地址声明 ([autoPlay]): 装载新章节恒起播 (上一章的暂停不得被
+        // 新章继承); 手选清晰度保持用户当前暂停意图。接纳时只把意图落一次到
+        // [playWhenReady], 卸载旧媒体不清它; 异步副本完成时直接沿用期间用户可能改写的值。
+        playWhenReady = screenModel.shared.autoPlay.value || loadedUrl == null || playWhenReady
         loadedUrl = url
         loadedHeaders = realHeaders
         // 先卸上一件媒体 (保留 AVPlayer 本体: 渲染面绑的是实例引用, 换源不换实例可避开
@@ -423,7 +554,7 @@ class IosVideoPlayerController(
         // 卸载/换源/释放即配对关闭; 授权失效直接报错 (重试拿到的还是同一条失效授权)
         // 换到非本地源: 旧稳定副本不再使用, 立即回收
         if (!url.startsWith("file://", true)) {
-            stableCopyPath?.let { runCatching { FileSystem.SYSTEM.delete(it.toPath()) } }
+            stableCopyPath?.let { ignoreError { FileSystem.SYSTEM.delete(it.toPath()) } }
             stableCopyPath = null
         }
         // 沙盒外本地视频: 先用协调把内容复制成稳定副本, 播放期间不再依赖授权租约
@@ -442,16 +573,31 @@ class IosVideoPlayerController(
                 return
             }
         }
-        val nsUrl = NSURL.URLWithString(url.canonicalizeUri()) ?: run {
+        loadMedia(url, realHeaders)
+    }
+
+    /**
+     * 用实际交给 AVPlayer 的地址与已剔除伪头的有效请求头创建 item、挂观察器并起播。
+     *
+     * 沙盒外文件副本只把副本地址传到这里供 AVPlayer 读取；[loadedUrl]/[loadedHeaders]
+     * 始终保留共享层发布的原地址与有效请求头，[playbackPositionFor] 按原址核对归属。
+     * 是否起播直接读目前的 [playWhenReady] (副本复制期间可被暂停改写，不得在此重算覆盖)。
+     * 起播恢复点必须在注册观察器之前写入：缓存命中时 KVO 初始回调会同步 onReady。
+     */
+    private fun loadMedia(
+        address: String,
+        headers: Map<String, String>,
+    ) {
+        val nsUrl = NSURL.URLWithString(address.canonicalizeUri()) ?: run {
             handlePlayError("视频地址不可用")
             return
         }
         // 请求头经 AVURLAsset options 注入 (与 HttpTtsPlayer.ios.kt / IosMediaService 同一写法);
         // 无头时传 null → 与修复前的 `AVURLAsset(nsUrl, null)` 逐字一致, 零行为变化
-        val options: Map<Any?, Any?>? = if (realHeaders.isEmpty()) {
+        val options: Map<Any?, Any?>? = if (headers.isEmpty()) {
             null
         } else {
-            mapOf<Any?, Any?>(AV_URL_ASSET_HTTP_HEADER_FIELDS_KEY to realHeaders)
+            mapOf<Any?, Any?>(AV_URL_ASSET_HTTP_HEADER_FIELDS_KEY to headers)
         }
         val newItem = AVPlayerItem(asset = AVURLAsset(nsUrl, options))
         item = newItem
@@ -469,7 +615,7 @@ class IosVideoPlayerController(
         registerEndObserver(newItem)
         registerBufferingObserver(newItem)
         registerStatusObserver(newItem)
-        if (keepPlaying) startPlayback()
+        if (playWhenReady) startPlayback()
         publishPlayback()
     }
 
@@ -499,16 +645,18 @@ class IosVideoPlayerController(
                 // 新副本就绪后再删旧副本 (旧播放此时已卸载)
                 val previous = stableCopyPath
                 stableCopyPath = localPath
-                previous?.let { runCatching { FileSystem.SYSTEM.delete(it.toPath()) } }
-                loadUrl("file://$localPath", headers)
+                previous?.let { ignoreError { FileSystem.SYSTEM.delete(it.toPath()) } }
+                // 副本地址只交给 AVPlayer 读取; loadedUrl/loadedHeaders 仍是共享层原址与有效请求头。
+                // 是否起播由 loadMedia 直接读当前的 playWhenReady (复制期间的 pause 已落下)。
+                loadMedia("file://$localPath", headers)
             } catch (e: CancellationException) {
                 copiedPath?.takeIf { it != stableCopyPath }?.let {
-                    runCatching { FileSystem.SYSTEM.delete(it.toPath()) }
+                    ignoreError { FileSystem.SYSTEM.delete(it.toPath()) }
                 }
                 throw e
             } catch (e: Throwable) {
                 copiedPath?.takeIf { it != stableCopyPath }?.let {
-                    runCatching { FileSystem.SYSTEM.delete(it.toPath()) }
+                    ignoreError { FileSystem.SYSTEM.delete(it.toPath()) }
                 }
                 rejectUnsupportedAddress("无法读取视频文件: ${e.message ?: e}")
             }
@@ -536,6 +684,24 @@ class IosVideoPlayerController(
      */
     override val bufferedMs: Long
         get() = item?.maxLoadedTimeRangeEndMs() ?: 0L
+
+    /**
+     * 仅当当前装载仍是 [identity] 对应的媒体且 item 已到 ReadyToPlay 时给位置/时长。
+     * 守卫取本控制器真实的装载事实 ([loadedUrl]/[loadedHeaders]/[ready]), 不按 url 单点猜;
+     * 与本类 [loadUrl] 的装载去重守卫同一口径 (含伪头剔除)。
+     * [ready] 进入点 = AvPlayerItemStatusObserver.onReady, 退出点 = unloadMedia (stop/release/
+     * 换源/出错均经它) 与 onFailed。
+     */
+    override fun playbackPositionFor(identity: VideoPlaybackIdentity): Pair<Long, Long>? {
+        if (!ready || item == null || player == null) return null
+        if (identity.url != loadedUrl ||
+            identity.headers.filterKeys { it != cookieJarHeader } != loadedHeaders
+        ) return null
+        val position = positionMs
+        val duration = durationMs
+        if (position < 0L || duration < 0L) return null
+        return position to duration
+    }
 
     override fun playPause() {
         val pl = player ?: return
@@ -626,7 +792,7 @@ class IosVideoPlayerController(
         // 页面销毁: 连 AVPlayer 本体一起放掉 (stop 不放, 见 [unloadMedia] 注释)
         player = null
         // 稳定副本归本控制器所有: 播放器放掉后清理
-        stableCopyPath?.let { runCatching { FileSystem.SYSTEM.delete(it.toPath()) } }
+        stableCopyPath?.let { ignoreError { FileSystem.SYSTEM.delete(it.toPath()) } }
         stableCopyPath = null
         publishPlayback()
     }
@@ -796,7 +962,7 @@ class IosVideoPlayerController(
         }
     }
 
-    /** 卸载当前 item 与观察器 (不清 loadedUrl: 由调用方按语义决定; 也不销毁 AVPlayer 本体) */
+    /** 卸载当前 item 与观察器 (不清 loadedUrl / playWhenReady: 由调用方按语义决定; 也不销毁 AVPlayer 本体) */
     private fun unloadMedia() {
         statusObserver?.dispose()
         statusObserver = null
@@ -841,7 +1007,7 @@ class IosVideoPlayerController(
  * 变换后的外接矩形反算 bounds, 把画面缩放抵消掉。
  */
 @OptIn(ExperimentalForeignApi::class)
-private class PlayerLayerView : UIView {
+internal class PlayerLayerView : UIView {
     val playerLayer = AVPlayerLayer()
 
     /** 当前画面缩放 (默认值 1.0): 布局/画面尺寸变化后按同一份比例重放, 故存在视图上 */
@@ -895,27 +1061,5 @@ private class PlayerLayerView : UIView {
             )
         )
         playerLayer.setTransform(CATransform3DMakeScale(zoomScale, zoomScale, 1.0))
-    }
-}
-
-/** 画中画生命周期回调 → 共享层平台真实态 ([IosVideoPlayPlatformProvider.pipActive])、请求结算与日志。 */
-private class IosPipDelegate : NSObject(), AVPictureInPictureControllerDelegateProtocol {
-    override fun pictureInPictureControllerDidStartPictureInPicture(pictureInPictureController: AVPictureInPictureController) {
-        IosVideoPlayPlatformProvider.pipActive = true
-        IosVideoPlayPlatformProvider.settlePipRequest()
-    }
-
-    override fun pictureInPictureControllerDidStopPictureInPicture(pictureInPictureController: AVPictureInPictureController) {
-        IosVideoPlayPlatformProvider.pipActive = false
-        IosVideoPlayPlatformProvider.settlePipRequest()
-    }
-
-    override fun pictureInPictureController(
-        pictureInPictureController: AVPictureInPictureController,
-        failedToStartPictureInPictureWithError: NSError,
-    ) {
-        IosVideoPlayPlatformProvider.pipActive = false
-        IosVideoPlayPlatformProvider.settlePipRequest()
-        AppLog.put("iOS 画中画启动失败: ${failedToStartPictureInPictureWithError.localizedDescription}")
     }
 }

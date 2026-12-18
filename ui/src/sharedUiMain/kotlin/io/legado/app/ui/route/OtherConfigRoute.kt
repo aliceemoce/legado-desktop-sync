@@ -33,13 +33,14 @@ import io.legado.app.ui.root.RouteEntry
 import io.legado.app.ui.root.ScreenModelStore
 import kotlinx.coroutines.launch
 import legado.ui.generated.resources.Res
-import legado.ui.generated.resources.bitmap_cache_size
-import legado.ui.generated.resources.bitmap_cache_size_summary
 import legado.ui.generated.resources.book_tree_uri_s
 import legado.ui.generated.resources.cancel
 import legado.ui.generated.resources.clear_cache
 import legado.ui.generated.resources.clear_cache_success
 import legado.ui.generated.resources.clear_webview_data
+import legado.ui.generated.resources.concurrent_rate
+import legado.ui.generated.resources.default_concurrent_rate
+import legado.ui.generated.resources.default_concurrent_rate_s
 import legado.ui.generated.resources.ok
 import legado.ui.generated.resources.other_setting
 import legado.ui.generated.resources.pre_download
@@ -86,7 +87,6 @@ fun OtherConfigRoute(
     val preDownloadFormat = stringResource(Res.string.pre_download_s)
     val threadCountFormat = stringResource(Res.string.threads_num)
     val webPortFormat = stringResource(Res.string.web_port_summary)
-    val bitmapCacheFormat = stringResource(Res.string.bitmap_cache_size_summary)
     val bookTreeUriSStr = stringResource(Res.string.book_tree_uri_s)
 
     // 弹窗/Toast 文案 (对照 app 端 R.string.xxx, 预解析供非 Composable lambda 使用)
@@ -98,10 +98,10 @@ fun OtherConfigRoute(
 
     // 弹窗显示状态 (对照 app 端各 showXxx / onXxx 点击型交互)
     var showUserAgentDialog by remember { mutableStateOf(false) }
-    var showBitmapCachePicker by remember { mutableStateOf(false) }
     var showPreDownloadPicker by remember { mutableStateOf(false) }
     var showWebPortPicker by remember { mutableStateOf(false) }
     var showThreadCountPicker by remember { mutableStateOf(false) }
+    var showDefaultConcurrentRateDialog by remember { mutableStateOf(false) }
     var showCustomPageKey by remember { mutableStateOf(false) }
     var showLocalPasswordDialog by remember { mutableStateOf(false) }
     // 文字操作菜单开启态: 读组件真实启用态 (对照原版 onCreatePreferences 里的回填),
@@ -124,11 +124,6 @@ fun OtherConfigRoute(
         if (state.bookTreeUriSummary.isEmpty()) {
             screenModel.updateBookTreeUriSummary(
                 pref.getStringOrNull(PreferKey.defaultBookTreeUri) ?: bookTreeUriSStr
-            )
-        }
-        if (state.bitmapCacheSummary.isEmpty()) {
-            screenModel.updateBitmapCacheSummary(
-                bitmapCacheFormat.replace("%s", appConfig.bitmapCacheSize.toString())
             )
         }
         if (state.preDownloadSummary.isEmpty()) {
@@ -156,7 +151,6 @@ fun OtherConfigRoute(
         OtherConfigScreen(
             userAgentSummary = state.userAgentSummary,
             bookTreeUriSummary = state.bookTreeUriSummary,
-            bitmapCacheSummary = state.bitmapCacheSummary,
             preDownloadSummary = state.preDownloadSummary,
             webPortSummary = state.webPortSummary,
             threadCountSummary = state.threadCountSummary,
@@ -173,19 +167,20 @@ fun OtherConfigRoute(
                 }
             },
             onUploadRule = { platform.showDirectLinkUploadConfigDialog() },
-            onBitmapCacheSize = { showBitmapCachePicker = true },
             onPreDownloadNum = { showPreDownloadPicker = true },
             onWebPort = { showWebPortPicker = true },
             onCleanCache = { showCleanCacheConfirm = true },
             onClearWebViewData = { showClearWebViewConfirm = true },
             onShrinkDatabase = { showShrinkDatabaseConfirm = true },
             onThreadCount = { showThreadCountPicker = true },
+            onDefaultConcurrentRate = { showDefaultConcurrentRateDialog = true },
             onCustomPageKey = { showCustomPageKey = true },
             // 唤醒锁两项只在真持锁的端显示 (Android 前台 WebService / AudioPlayService)
             showWakeLock = platform.wakeLockSupported,
             // 以下几项都是"只有声明支持的端才真实消费该 pref"的条目, 不支持的端隐藏,
             // 免得用户拨了一个完全无效的开关 (各 gate 的判定依据见 PlatformCapabilities)
             showCronet = platform.cronetSupported,
+            showAutoPip = platform.autoPipSupported,
             showPredictiveBack = platform.predictiveBackSupported,
             showLanguage = platform.languageSwitchSupported,
             onLanguageChange = { platform.applyAppLanguage() },
@@ -221,23 +216,6 @@ fun OtherConfigRoute(
                 showUserAgentDialog = false
             },
             onDismiss = { showUserAgentDialog = false },
-        )
-    }
-
-    // 图片缓存大小 NumberPicker (对照 app 端 onBitmapCacheSize: 1..1024)
-    if (showBitmapCachePicker) {
-        NumberPickerDialog(
-            title = stringResource(Res.string.bitmap_cache_size),
-            value = appConfig.bitmapCacheSize,
-            range = 1..1024,
-            onConfirm = {
-                pref.putInt(PreferKey.bitmapCacheSize, it)
-                // 对照 app 端 onSharedPreferenceChanged: bitmap_cache_size_summary
-                screenModel.updateBitmapCacheSummary(
-                    bitmapCacheFormat.replace("%s", it.toString())
-                )
-            },
-            onDismiss = { showBitmapCachePicker = false },
         )
     }
 
@@ -290,6 +268,21 @@ fun OtherConfigRoute(
                 )
             },
             onDismiss = { showThreadCountPicker = false },
+        )
+    }
+
+    // 默认并发率: 书源未设置/无限制时使用, 值按源并发率同一语法解析 (空 = 不限制)
+    if (showDefaultConcurrentRateDialog) {
+        TextInputDialog(
+            title = stringResource(Res.string.default_concurrent_rate),
+            message = stringResource(Res.string.default_concurrent_rate_s),
+            initialValue = pref.getStringOrNull(PreferKey.defaultConcurrentRate).orEmpty(),
+            hint = stringResource(Res.string.concurrent_rate),
+            onConfirm = { value ->
+                pref.putString(PreferKey.defaultConcurrentRate, value.trim().ifEmpty { null })
+                showDefaultConcurrentRateDialog = false
+            },
+            onDismiss = { showDefaultConcurrentRateDialog = false },
         )
     }
 

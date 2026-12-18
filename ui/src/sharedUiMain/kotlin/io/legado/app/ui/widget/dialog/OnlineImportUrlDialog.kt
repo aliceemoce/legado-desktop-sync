@@ -102,6 +102,7 @@ fun OnlineImportUrlDialog(
                 onValueChange = { url = it },
                 label = "url",
                 singleLine = true,
+                autoFocus = true,
                 modifier = Modifier.fillMaxWidth(),
             )
             // 历史记录列表 (点击回填输入框, 删除按钮移除并持久化)

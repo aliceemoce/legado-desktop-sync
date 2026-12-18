@@ -1,13 +1,16 @@
+@file:OptIn(androidx.compose.ui.InternalComposeUiApi::class)
+
 package io.legado.app
 
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalPlatformWindowInsets
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.window.ComposeUIViewController
 import io.legado.app.constant.AppLog
@@ -30,6 +33,7 @@ import io.legado.app.ui.IosPlatformCapabilities
 import io.legado.app.ui.IosPlatformServices
 import io.legado.app.ui.IosNotificationPublisher
 import io.legado.app.ui.book.audio.AudioPlayPlatformProviders
+import io.legado.app.ui.book.audio.IosAudioLyricOverlayHost
 import io.legado.app.ui.book.audio.SharedAudioPlayPlatformProvider
 import io.legado.app.ui.book.manga.IosMangaReaderPlatform
 import io.legado.app.ui.book.manga.MangaReaderScreenModel
@@ -42,13 +46,16 @@ import io.legado.app.ui.association.DeepLinkImportHost
 import io.legado.app.ui.about.notifyAppCrash
 import io.legado.app.ui.about.preferenceUpVersionStore
 import io.legado.app.ui.about.upVersion
+import io.legado.app.ui.compose.platform.IosVolumeKeyInputHost
 import io.legado.app.ui.compose.platform.LocalAppConfigProvider
 import io.legado.app.ui.compose.platform.LocalEventBusProvider
 import io.legado.app.ui.compose.platform.LocalThemeStoreProvider
 import io.legado.app.ui.compose.platform.SharedAppConfigProvider
 import io.legado.app.ui.compose.platform.SharedEventBusProvider
 import io.legado.app.ui.compose.platform.SharedThemeStoreProvider
+import io.legado.app.ui.compose.platform.rememberIosFixedBottomWindowInsets
 import io.legado.app.ui.compose.theme.AppTheme
+import io.legado.app.ui.compose.toast.UiToastHost
 import io.legado.app.ui.reader.ReaderDictWord
 import io.legado.app.ui.reader.ReaderImageActionMenu
 import io.legado.app.ui.root.AppFontScaleScope
@@ -58,8 +65,11 @@ import io.legado.app.ui.root.LegadoApp
 import io.legado.app.ui.root.PlatformCapabilityProviders
 import io.legado.app.ui.root.PlatformServiceProviders
 import io.legado.app.ui.root.ScreenModelStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import platform.UIKit.UIViewController
 
@@ -80,6 +90,8 @@ fun MainViewController(): UIViewController {
     PlatformServiceProviders.register(IosPlatformServices)
     ReaderPlatformProviders.register(IosReaderPlatformProvider)
     AudioPlayPlatformProviders.register(SharedAudioPlayPlatformProvider)
+    // iOS 跨应用歌词走系统画中画; 在窗口创建前挂上, 只随播放开关启停
+    IosAudioLyricOverlayHost.attach()
     MangaReaderScreenModel.Providers.register(IosMangaReaderPlatform)
     VideoPlayPlatformProviders.register(IosVideoPlayPlatformProvider)
     // 通知点击处理 (解出 userInfo 里的路由 → LaunchRequestBus 导航)。
@@ -110,6 +122,7 @@ fun MainViewController(): UIViewController {
         // 零薄壳: AppNavigator + ScreenModelStore 是唯一状态源 (对照 desktop Main.kt line 346-347)
         val navigator = remember { AppNavigator(AppRoute.Main()) }
         val screenModelStore = remember { ScreenModelStore() }
+        val iosFixedWindowInsets = rememberIosFixedBottomWindowInsets()
 
         // 系统深浅色变化入口 (themeMode="0" 跟随系统): Compose 侧读到的系统深色值回写业务层,
         // 由业务层按新的日/夜重算并应用主题色 (初值走同一条链, 见注册期的 NativeSystemTheme.init)
@@ -119,6 +132,7 @@ fun MainViewController(): UIViewController {
         }
 
         CompositionLocalProvider(
+            LocalPlatformWindowInsets provides iosFixedWindowInsets,
             LocalThemeStoreProvider provides themeStoreProvider,
             LocalAppConfigProvider provides appConfigProvider,
             LocalEventBusProvider provides eventBusProvider,
@@ -137,7 +151,9 @@ fun MainViewController(): UIViewController {
             AppFontScaleScope {
                 // 对话框尺寸锚点取宿主窗口可用区 (对话框层读到的是对话框自己的窗口, 会与内容互相反馈)
                 AppTheme(anchor = LocalWindowInfo.current.containerSize) {
-                    Column(modifier = Modifier.fillMaxSize()) {
+                    // 根容器用 Box 而非 Column: 下方各宿主 (文本菜单/查词/Toast) 靠 Z 序叠在页面上,
+                    // Column 的兄弟节点永不重叠, 宿主拿不到可覆盖页面的布局空间
+                    Box(modifier = Modifier.fillMaxSize()) {
                         // 零薄壳: shared LegadoApp 统一管理导航栈 + ScreenModel 生命周期,
                         // 所有路由由 shared RouteContent 直接渲染; 根级键盘焦点由 shared 内部处理
                         // (handleBackKey 与焦点节点同链, 无控件持焦时键盘事件仍可达)
@@ -145,6 +161,9 @@ fun MainViewController(): UIViewController {
                             navigator = navigator,
                             screenModelStore = screenModelStore,
                         )
+                        // iOS 硬件音量键输入宿主 (同根唯一一份, 仅在当前可交互且快捷键栈存在
+                        // 启用中的音量快捷键时接管, 退出条件即释放恢复系统音量)
+                        IosVolumeKeyInputHost()
                         // 启动期维护 (下沉件 StartupMaintenanceShared, 与 Android/桌面同一份):
                         // 默认数据补齐 + 缓存清理 + WebDav 进度同步。必须排在下方"升级更新日志"之前
                         // —— 维护的"这一版要不要补默认数据"与弹窗"这一版要不要展示"读的是**同一份
@@ -178,6 +197,8 @@ fun MainViewController(): UIViewController {
                                 if (AppWebDavShared.authorization == null) {
                                     runCatching { AppWebDavShared.upConfig() }
                                         .onFailure {
+                                            if (it is CancellationException) throw it
+                                            currentCoroutineContext().ensureActive()
                                             AppLog.put("启动期 WebDav 认证失败\n${it.message}", it)
                                         }
                                 }
@@ -225,6 +246,9 @@ fun MainViewController(): UIViewController {
                     ReaderImageActionMenu.Host()
                     // 阅读页文本操作菜单查词宿主 (四端同一份, 见 shared ReaderDictWord)
                     ReaderDictWord.Host()
+                    // 窗口内 Toast 宿主 (与桌面端同一份): 底部居中胶囊, 自动消失, 不拦截点击。
+                    // 挂最后 = Z 序最高, 不被上面各宿主与页面盖住
+                    UiToastHost()
                 }
             }
         }

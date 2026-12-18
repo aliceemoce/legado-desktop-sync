@@ -102,7 +102,6 @@ abstract class BaseReadAloudService : BaseService() {
     }
     private val audioFocus by lazy {
         AudioFocusController(
-            logTag = "TTS",
             isPaused = { pause },
             onPause = { abandon -> pauseReadAloud(abandon) },
             onResume = { resumeReadAloud() }
@@ -504,6 +503,14 @@ abstract class BaseReadAloudService : BaseService() {
                         R.drawable.ic_time_add_24dp
                     ).build()
                 )
+                // 媒体卡片的第二个自定义位固定在最右
+                .addCustomAction(
+                    PlaybackStateCompat.CustomAction.Builder(
+                        "Stop",
+                        androidAppString("stop"),
+                        R.drawable.ic_stop_black_24dp
+                    ).build()
+                )
                 .build()
         )
     }
@@ -541,7 +548,10 @@ abstract class BaseReadAloudService : BaseService() {
                 stopSelf()
             }
             override fun onCustomAction(action: String, extras: Bundle?) {
-                if (action == "ACTION_ADD_TIMER") sleepTimer?.add()
+                when (action) {
+                    "ACTION_ADD_TIMER" -> sleepTimer?.add()
+                    "Stop" -> stopSelf()
+                }
             }
         })
         mediaSessionCompat.setMediaButtonReceiver(

@@ -15,6 +15,7 @@ import io.legado.app.help.LifecycleHelp
 import io.legado.app.help.i18n.androidAppString
 import io.legado.app.help.toast.Toasters
 import io.legado.app.ui.main.MainActivity
+import io.legado.app.ui.main.audioDirectTarget
 import io.legado.app.ui.main.videoDirectTarget
 import io.legado.app.ui.root.AppRoute
 import io.legado.app.ui.root.LaunchRequest
@@ -26,7 +27,10 @@ import io.legado.app.ui.file.registerHandleFile
 import io.legado.app.ui.root.PlatformCapabilities
 import io.legado.app.ui.root.PlatformCapabilityProviders
 import io.legado.app.ui.widget.dialog.WaitDialog
+import io.legado.app.utils.printOnDebug
 import io.legado.app.utils.startActivity
+import io.legado.app.utils.toastOnUi
+import kotlinx.coroutines.CancellationException
 
 /**
  * legado:// / yuedu:// deep link + 文件关联透明壳 Activity (对照 master AssociationActivity):
@@ -64,22 +68,32 @@ class AssociationActivity : BaseComposeActivity(theme = Theme.Transparent, image
                 override fun exitApplication() = finish()
 
                 override fun openExternalUrl(url: String) {
-                    runCatching {
+                    try {
                         startActivity(
                             Intent(Intent.ACTION_VIEW, url.toUri()).apply {
                                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                             }
                         )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        this@AssociationActivity.toastOnUi(e.localizedMessage ?: "open url error")
+                        e.printOnDebug()
                     }
                 }
 
                 override fun shareText(text: String) {
-                    runCatching {
+                    try {
                         val intent = Intent(Intent.ACTION_SEND).apply {
                             type = "text/plain"
                             putExtra(Intent.EXTRA_TEXT, text)
                         }
                         startActivity(Intent.createChooser(intent, null))
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        this@AssociationActivity.toastOnUi(e.localizedMessage ?: "share error")
+                        e.printOnDebug()
                     }
                 }
             }
@@ -117,18 +131,23 @@ class AssociationActivity : BaseComposeActivity(theme = Theme.Transparent, image
 
             override fun openExternalUrl(url: String) {
                 val context = LifecycleHelp.currentActivity ?: return
-                runCatching {
+                try {
                     context.startActivity(
                         Intent(Intent.ACTION_VIEW, url.toUri()).apply {
                             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         }
                     )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    context.toastOnUi(e.localizedMessage ?: "open url error")
+                    e.printOnDebug()
                 }
             }
 
             override fun shareText(text: String) {
                 val context = LifecycleHelp.currentActivity ?: return
-                runCatching {
+                try {
                     context.startActivity(
                         Intent.createChooser(
                             Intent(Intent.ACTION_SEND).apply {
@@ -138,6 +157,11 @@ class AssociationActivity : BaseComposeActivity(theme = Theme.Transparent, image
                             null
                         )
                     )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    context.toastOnUi(e.localizedMessage ?: "share error")
+                    e.printOnDebug()
                 }
             }
         }
@@ -294,12 +318,19 @@ class AssociationActivity : BaseComposeActivity(theme = Theme.Transparent, image
     }
 
     private fun handleIntent(intent: Intent) {
-        // 视频直投排在文件关联(书籍)分流之前: manifest 的视频 VIEW filter 就挂在本壳上, 不抢下来
-        // 会被 FileAssociationImport 当书嗅探并弹"不支持该格式"。判据与 MainActivity 共用
-        // [videoDirectTarget] (shared VideoDirect 一份); asRoot = 书架不进栈, back 即退调用方。
+        // 音频/视频直投排在文件关联(书籍)分流之前: manifest 的对应 VIEW filter 就挂在本壳上,
+        // 不抢下来会被 FileAssociationImport 当书嗅探并弹"不支持该格式"。判据与 MainActivity 共用
+        // [videoDirectTarget]/[audioDirectTarget] (shared VideoDirect/AudioDirect 各一份);
+        // asRoot = 书架不进栈, back 即退调用方。
         intent.videoDirectTarget()?.let { target ->
             // 视频真实分发只结清它本条; 壳里还有其他在途工作 (已接纳导入等) 不能连带收掉
             LaunchRequestBus.dispatch(LaunchRequest.OpenRoute(AppRoute.VideoPlay(target), asRoot = true))
+            startActivity<MainActivity>()
+            maybeFinish()
+            return
+        }
+        intent.audioDirectTarget()?.let { target ->
+            LaunchRequestBus.dispatch(LaunchRequest.OpenRoute(target, asRoot = true))
             startActivity<MainActivity>()
             maybeFinish()
             return

@@ -16,6 +16,9 @@ import io.legado.app.help.config.ThemeConfigProviders
 import io.legado.app.help.storage.BackupRestoreHooks
 import io.legado.app.help.storage.BackupShared
 import io.legado.app.utils.systemCurrentTimeMillis
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 /**
  * 启动期维护编排 (commonMain 下沉版)。
@@ -131,7 +134,10 @@ object StartupMaintenanceShared {
             // 对照 app 端 "where not exists" 语义: 已存在的分组保留用户改动, 不覆盖
             val missing = presets.filter { dao.getByID(it.groupId) == null }
             if (missing.isNotEmpty()) dao.insert(*missing.toTypedArray())
-        }.onFailure { AppLog.put("补齐预置书架分组失败", it) }
+        }.onFailure {
+            if (it is CancellationException) throw it
+            AppLog.put("补齐预置书架分组失败", it)
+        }
     }
 
     /**
@@ -145,7 +151,10 @@ object StartupMaintenanceShared {
             val existing = dao.all().map { it.type to it.key }.toSet()
             val missing = DefaultDataShared.keyboardAssists.filter { (it.type to it.key) !in existing }
             if (missing.isNotEmpty()) dao.insert(*missing.toTypedArray())
-        }.onFailure { AppLog.put("补齐默认键盘助手失败", it) }
+        }.onFailure {
+            if (it is CancellationException) throw it
+            AppLog.put("补齐默认键盘助手失败", it)
+        }
     }
 
     /**
@@ -176,6 +185,7 @@ object StartupMaintenanceShared {
             )
             if (isLast) return
             runCatching { import() }.onFailure {
+                if (it is CancellationException) throw it
                 // isLastVersion 内已写回版本 key, 与原版一致: 这一版不再重试
                 AppLog.put("$what 失败 (资源版本号已推进, 与原版一致不重试)", it)
             }
@@ -231,6 +241,7 @@ object StartupMaintenanceShared {
         }.onSuccess {
             prefs.putLong(LocalConfigKeys.lastCacheCleanup, systemCurrentTimeMillis())
         }.onFailure {
+            if (it is CancellationException) throw it
             AppLog.put("启动期缓存清理失败\n${it.message}", it)
         }
     }
@@ -323,7 +334,7 @@ object StartupMaintenanceShared {
      * **必须先显式认证**: `downloadAllBookProgress` 首行是 `authorization ?: return`,
      * app 端之所以能用, 靠的是 `AppWebDav` object 初始化时那次 `upConfig()`; 其余端没有那个
      * 初始化块, 直接调会静默 no-op (表现为"开了同步但进度永远拉不下来")。所以这里显式
-     * [AppWebDavShared.upConfig], 认证不成 (未配置账号 / 断网 / 密码错) 就干净地不拉。
+     * [AppWebDavShared.upConfig]。未取得凭据时直接返回，认证或下载失败记录日志；取消继续向上传播。
      *
      * @param ensureAuthorization 认证入口。默认是共享层的 [AppWebDavShared.upConfig];
      *   app 端传入自己的 `AppWebDav.upConfig` —— 它在共享认证之外还要初始化 Android 专属的
@@ -334,9 +345,15 @@ object StartupMaintenanceShared {
         ensureAuthorization: suspend () -> Unit = { AppWebDavShared.upConfig() },
     ) {
         if (!AppConfigProviders.get().syncBookProgress) return
-        runCatching { ensureAuthorization() }
-            .onFailure { AppLog.put("启动期 WebDav 认证失败\n${it.message}", it) }
-        if (AppWebDavShared.authorization == null) return
-        AppWebDavShared.downloadAllBookProgress()
+        try {
+            ensureAuthorization()
+            if (AppWebDavShared.authorization == null) return
+            AppWebDavShared.downloadAllBookProgress()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            AppLog.put("启动期同步阅读进度失败\n${e.message}", e)
+        }
     }
 }

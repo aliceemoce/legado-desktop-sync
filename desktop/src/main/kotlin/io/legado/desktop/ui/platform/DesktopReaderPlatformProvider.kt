@@ -33,7 +33,6 @@ import io.legado.app.ui.book.read.ReaderDialogEvent
 import io.legado.app.ui.book.read.ReaderPlatformProvider
 import io.legado.app.ui.book.read.ReaderScreenModel
 import io.legado.app.ui.book.read.createReadMenuColors
-import io.legado.app.ui.book.read.hasBgImageByPath
 import io.legado.app.ui.book.read.page.AutoPagerCompose
 import io.legado.app.ui.book.read.page.SelectionGeometry
 import io.legado.app.ui.book.read.readerAutoPageActive
@@ -458,11 +457,11 @@ private class DesktopReadAloudControls(
     override fun stop() = DesktopReadAloudHost.stop()
 
     override fun prevChapter() {
-        screenModel.viewModel.moveToPrevChapter()
+        screenModel.viewModel.moveToPrevChapter(toLast = false, resetOffset = true)
     }
 
     override fun nextChapter() {
-        screenModel.viewModel.moveToNextChapter()
+        screenModel.viewModel.moveToNextChapter(resetOffset = true)
     }
 
     override fun prevParagraph() = DesktopReadAloudHost.prevParagraph()
@@ -535,10 +534,6 @@ private class DesktopReadMenuState(
     override val bgColor: Int get() = menuTheme.bgColor
     override val textColor: Int get() = menuTheme.textColor
 
-    // 窗口背景图时顶栏透明让背景图透出; 与 LegadoApp 壁纸层同一数据源
-    override val hasBgImage: Boolean
-        get() = hasBgImageByPath(DesktopThemeStoreProvider().bgImagePath)
-
     override var titleBarAdditionVisible by mutableStateOf(
         runCatching {
             PreferenceProviders.get().getBoolean(PreferKey.showReadTitleAddition, true)
@@ -557,7 +552,7 @@ private class DesktopReadMenuState(
     fun startAloudPageWatch() {
         aloudPageWatchJob?.cancel()
         aloudPageWatchJob = autoPageScope.launch {
-            ReadBookEvents.seekBarChange.collect { aloudPageChanged = true }
+            ReadBookEvents.pageChanged.collect { aloudPageChanged = true }
         }
     }
 
@@ -716,21 +711,5 @@ private class DesktopReadMenuState(
         titleBarAdditionVisible = runCatching {
             PreferenceProviders.get().getBoolean(PreferKey.showReadTitleAddition, true)
         }.getOrDefault(true)
-    }
-
-    override fun upSeekBar() {
-        val pageBehavior = PreferenceProviders.get()
-            .getString(PreferKey.progressBarBehavior, "page") == "page"
-        seekMax = if (pageBehavior) {
-            (screenModel.viewModel.curTextChapter.value?.pageSize?.minus(1) ?: -1)
-                .coerceAtLeast(0)
-        } else {
-            (screenModel.viewModel.simulatedChapterSize - 1).coerceAtLeast(0)
-        }
-        seekValue = if (pageBehavior) {
-            screenModel.viewModel.durPageIndex.value
-        } else {
-            screenModel.viewModel.durChapterIndex.value
-        }
     }
 }

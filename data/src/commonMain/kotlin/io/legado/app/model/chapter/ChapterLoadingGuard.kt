@@ -13,26 +13,19 @@ import kotlin.coroutines.CoroutineContext
 /**
  * 章节装载的并发守卫 + 任务表。
  *
- * 收敛原先四份实现: `ReadBookViewModelShared`(守卫 + 任务表)、`ReadBookShared`、
- * `MangaReaderViewModelShared`、`AudioPlayManager` 的 `addLoading/removeLoading`。
- * 视频侧原用 `loadChapterToken` 轮次令牌另成一套, 也改走本类 (令牌语义 =
- * 「同章新任务替换旧任务」的特例)。
+ * 四模式共用: 同章互斥、任务登记、切章清退。
  *
  * # 能力
  * - [tryAdd] / [release]: 同章不并发装载 (原版 `addLoading` / `removeLoading`)。
  * - [launch]: 以 index 记账启动装载任务, **同章新任务取消并替换旧任务**。
- * - [launchIfNoJob]: 该章没有登记任务时才启动 (重排类入口), 查与启原子。
- * - [launchIfIdle]: 抢到装载权才启动, 该章已在装载则放弃本次调用。
+ * - [launchIfNoJob]: 该章没有登记任务时才启动 (同章已有任务则放弃本次), 查与启原子。
  * - [currentJob] / [isCurrentJob]: 任务身份查询。
- * - [cancelOutside]: 切章后取消三章窗口外的在途任务。
+ * - [cancelOutside] / [cancelKeepOnly] / [clear]: 切章/切书清退在途任务与标记。
  *
- * # 两种启动语义
- * - **[launch] (装载全程在任务内)**: 文字 / 视频 —— 正文获取是 suspend, 在任务内 await
- *   完成。任务被替换即旧装载真死, 故装载标记的生命周期与任务一致。
- * - **[launchIfIdle] (装载跨出任务)**: 漫画 —— 任务只负责启动 fire-and-forget 下载
- *   (跑在独立 downloadScope 上, 不随任务取消), 标记必须活到下载回调的
- *   `contentLoadFinish`。此时**不能**做同章替换: 取消一个已把活交出去的任务毫无意义,
- *   却会让新任务被旧任务留下的标记挡住而空跑, 最终谁都不再释放, 永久堵死该章。
+ * # 装载标记与任务
+ * 装载标记的生命周期与装载任务一致: 四种模式的正文获取都是 suspend, 在任务内 await
+ * 完成 (漫画的网络下载同样在任务内等结果), 因此任务结束即装载结束; 任务被替换或清退时
+ * 标记一并清掉, 不会留下无人释放的标记。
  *
  * # 锁纪律
  * 锁内只做纯内存的容器读写 (以及 [withCurrentJob] 的纯内存状态提交),
@@ -49,6 +42,7 @@ class ChapterLoadingGuard(
 ) {
     private val lock = SynchronizedObject()
     private val loadingChapters = mutableSetOf<Int>()
+
     private val jobs = mutableMapOf<Int, Job>()
 
     /**
@@ -121,7 +115,9 @@ class ChapterLoadingGuard(
 
     /** 无协程上下文时的强制释放 (非 suspend 调用点, 如失败早退分支)。 */
     fun releaseNow(index: Int) {
-        synchronized(lock) { loadingChapters.remove(index) }
+        synchronized(lock) {
+            loadingChapters.remove(index)
+        }
     }
 
     /**
@@ -129,7 +125,16 @@ class ChapterLoadingGuard(
      *
      * 装载标记的生命周期与任务一致: 登记时清掉上一轮的标记, 任务收尾时清掉自己的。
      */
-    fun launch(index: Int, block: suspend CoroutineScope.() -> Unit): Job {
+    fun launch(index: Int, block: suspend CoroutineScope.() -> Unit): Job = registerJob(index, block)()
+
+    /** 登记时替换旧任务，返回无返回值的启动动作须在调用方的进度锁外执行。 */
+    fun register(index: Int, block: suspend CoroutineScope.() -> Unit): () -> Unit {
+        val startJob = registerJob(index, block)
+        return { startJob().let { } }
+    }
+
+    /** 登记时替换旧任务，返回的启动动作须在调用方的进度锁外执行；仅 [launch] 消费返回的 Job。 */
+    private fun registerJob(index: Int, block: suspend CoroutineScope.() -> Unit): () -> Job {
         // 先建 LAZY 任务并登记, 再取消旧任务, 最后启动: 旧任务的 finally 无论何时跑,
         // 看到的 jobs[index] 都已是新任务, [release] 的身份校验就能拦住它 —— 先 cancel
         // 后登记会留一个窗口: 新任务已 tryAdd 而旧任务的 finally 看到空表, 把新标记清掉。
@@ -138,18 +143,10 @@ class ChapterLoadingGuard(
             loadingChapters.remove(index)
             jobs.put(index, job)
         }
-        // cancel 出锁再做, 见类注释的锁纪律
-        expired?.cancel()
-        job.invokeOnCompletion {
-            synchronized(lock) {
-                if (jobs[index] === job) {
-                    jobs.remove(index)
-                    loadingChapters.remove(index)
-                }
-            }
+        return {
+            expired?.cancel()
+            start(index, job)
         }
-        job.start()
-        return job
     }
 
     /**
@@ -166,6 +163,10 @@ class ChapterLoadingGuard(
             job.cancel()
             return null
         }
+        return start(index, job)
+    }
+
+    private fun start(index: Int, job: Job): Job {
         job.invokeOnCompletion {
             synchronized(lock) {
                 if (jobs[index] === job) {
@@ -179,44 +180,15 @@ class ChapterLoadingGuard(
     }
 
     /**
-     * 抢到装载权才启动任务; 该章已在装载中则不启动并返回 null (漫画)。
-     *
-     * 不做同章替换, 与原版漫画一致 (`addLoading` 失败即放弃本次调用)。
-     * 标记的释放归调用方: 交接给下载则由下载回调释放, 未交接 (早退 / 抛错 / 取消)
-     * 则由调用方 finally 释放 —— 本方法不能代它清: 任务正常结束时下载才刚起步。
-     */
-    fun launchIfIdle(index: Int, block: suspend CoroutineScope.() -> Unit): Job? {
-        // 先建 LAZY 任务, 使「抢标记 + 登记任务表」在同一把锁内完成: 分两次取锁会让
-        // 切书的 [clear] 从中间插进来, 本任务既逃过取消又占着标记。
-        val job = scope.launch(GuardedChapter(index), CoroutineStart.LAZY, block)
-        val acquired = synchronized(lock) {
-            if (loadingChapters.contains(index)) {
-                false
-            } else {
-                loadingChapters.add(index)
-                jobs[index] = job
-                true
-            }
-        }
-        if (!acquired) {
-            // LAZY 任务未 start, cancel 只是丢弃壳子, block 不会执行
-            job.cancel()
-            return null
-        }
-        // 只摘任务表, 不动标记 (标记比本任务活得长, 见 KDoc)
-        job.invokeOnCompletion {
-            synchronized(lock) { if (jobs[index] === job) jobs.remove(index) }
-        }
-        job.start()
-        return job
-    }
-
-    /**
      * 取消 [center] 三章窗口外的在途任务; [clearAll] = true 时全部取消 (切书 / 销毁)。
-     *
      * 一并清掉这些章的装载标记: 任务已死, 标记留着会永久堵住该章的重新装载。
      */
     fun cancelOutside(center: Int, clearAll: Boolean = false) {
+        detachOutside(center, clearAll)()
+    }
+
+    /** 持进度锁时只摘除过期任务，出锁后再取消任务和段评。 */
+    fun detachOutside(center: Int, clearAll: Boolean = false): () -> Unit {
         val expiredJobs = arrayListOf<Job>()
         val expiredIndices = arrayListOf<Int>()
         synchronized(lock) {
@@ -232,8 +204,35 @@ class ChapterLoadingGuard(
             }
             if (clearAll) loadingChapters.clear()
         }
+        return {
+            expiredJobs.forEach { it.cancel() }
+            if (onExpired != null) onExpired(expiredIndices, clearAll)
+        }
+    }
+
+    /**
+     * 只保留 [center] 这一章的在途任务, 取消其余全部 (含三章窗口内的邻章)。
+     *
+     * 用于"当前章沿用、邻章失效"的场合 (正文处理配置变化): [cancelOutside] 的窗口语义会
+     * 保留前后邻章, 旧配置的邻章装载完成后仍会回填缓存与滑窗。
+     */
+    fun cancelKeepOnly(center: Int) {
+        val expiredJobs = arrayListOf<Job>()
+        val expiredIndices = arrayListOf<Int>()
+        synchronized(lock) {
+            val iterator = jobs.iterator()
+            while (iterator.hasNext()) {
+                val (index, job) = iterator.next()
+                if (index != center) {
+                    expiredJobs.add(job)
+                    expiredIndices.add(index)
+                    iterator.remove()
+                    loadingChapters.remove(index)
+                        }
+            }
+        }
         for (i in expiredJobs.indices) expiredJobs[i].cancel()
-        onExpired?.invoke(expiredIndices, clearAll)
+        onExpired?.invoke(expiredIndices, false)
     }
 
     /** 清空所有标记与任务 (切书)。 */

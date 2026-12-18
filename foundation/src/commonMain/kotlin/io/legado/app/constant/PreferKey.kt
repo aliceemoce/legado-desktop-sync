@@ -53,6 +53,7 @@ object PreferKey {
     const val fontFolder = "fontFolder"
     const val restoreIgnore = "restoreIgnore"
     const val threadCount = "threadCount"
+    const val defaultConcurrentRate = "defaultConcurrentRate"
     const val webPort = "webPort"
     const val keepLight = "keep_light"
     const val webService = "webService"
@@ -91,12 +92,11 @@ object PreferKey {
     const val syncBookProgress = "syncBookProgress"
     const val syncBookProgressPlus = "syncBookProgressPlus"
     const val cronet = "Cronet"
-    const val bitmapCacheSize = "bitmapCacheSize"
+    const val autoPip = "autoPip"
     const val preDownloadNum = "preDownloadNum"
     const val mangaPreDownloadNum = "mangaPreDownloadNum"
     const val mangaAutoPageSpeed = "mangaAutoPageSpeed"
     const val mangaFooterConfig = "mangaFooterConfig"
-    const val enableMangaHorizontalScroll = "enableMangaHorizontalScroll"
     const val hideMangaTitle = "hideMangaTitle"
     const val mangaColorFilter = "mangaColorFilter"
     const val enableMangaGray = "enableMangaGray"
@@ -141,6 +141,23 @@ object PreferKey {
 
     /** 上面两个辉光开关的默认值 (读取处统一引用它, 不各写一遍字面量) */
     const val audioGlowDefault = true
+
+    /**
+     * 桌面歌词浮窗位置 (本机坐标, 本机保存)。
+     *
+     * 位置只在当前设备上有意义, 两个键随备份排除 (见 BackupConfigShared.ignorePrefKeys);
+     * 样式键走正常备份。
+     */
+    const val audioLyricOverlayX = "audioLyricOverlayX"
+    const val audioLyricOverlayY = "audioLyricOverlayY"
+
+    /** 桌面歌词浮窗样式 (随配置备份)。 */
+    const val audioLyricOverlayDisplayMode = "audioLyricOverlayDisplayMode"
+    const val audioLyricOverlayWidth = "audioLyricOverlayWidth"
+    const val audioLyricOverlayFontSize = "audioLyricOverlayFontSize"
+    const val audioLyricOverlayTextColor = "audioLyricOverlayTextColor"
+    const val audioLyricOverlayBackgroundAlpha = "audioLyricOverlayBackgroundAlpha"
+    const val audioLyricOverlayShowNextLine = "audioLyricOverlayShowNextLine"
     const val progressBarBehavior = "progressBarBehavior"
     const val sourceEditMaxLine = "sourceEditMaxLine"
     const val ttsTimer = "ttsTimer"
@@ -181,6 +198,7 @@ object PreferKey {
     const val streamReadAloudAudio = "streamReadAloudAudio"
     const val pauseReadAloudWhilePhoneCalls = "pauseReadAloudWhilePhoneCalls"
     const val readAloudByMediaButton = "readAloudByMediaButton"
+    const val lastMediaPlayBookUrl = "lastMediaPlayBookUrl"
     const val devFeat = "devFeat"
     const val bookInfoHorizontalLayout = "bookInfoHorizontalLayout"
     const val disableMangaPageAnim = "disableMangaPageAnim"
@@ -200,8 +218,11 @@ object PreferKey {
     const val bgImageN = "backgroundImageNight"
     const val bgImageNBlurring = "backgroundImageNightBlurring"
 
-    // 莫奈取色自动跟随壁纸开关 (Android 12+): 行为模式开关, 非主题色/背景图载荷, 不入 themePrefKeys
+    // 莫奈取色开关 (Android 12+): 开启时主题读取优先用 monetColorPalette 派生色层, 用户主题色八键不被改写
     const val monetWallpaperFollow = "monetWallpaperFollow"
+
+    // 本机壁纸派生色层 (日/夜各三色打包): 随时可重建的运行数据, 不随备份迁移
+    const val monetColorPalette = "monetColorPalette"
     const val showReadTitleAddition = "showReadTitleAddition"
     const val contentSelectSpeakMod = "contentReadAloudMod"
 

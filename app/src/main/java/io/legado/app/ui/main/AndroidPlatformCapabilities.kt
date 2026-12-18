@@ -11,17 +11,6 @@ import android.os.Build
 import android.provider.Settings
 import android.view.RoundedCorner
 import android.view.ViewConfiguration
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.selection.toggleable
-import androidx.compose.material.Text
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.semantics.Role
 import androidx.core.net.toUri
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.ViewModel
@@ -42,7 +31,6 @@ import io.legado.app.data.entities.BookSource
 import io.legado.app.data.entities.BookSourcePart
 import io.legado.app.data.entities.HttpTTS
 import io.legado.app.exception.InvalidBooksDirException
-import io.legado.app.exception.LocalBookSourceFileDeleteException
 import io.legado.app.exception.NoStackTraceException
 import io.legado.app.help.AppWebDav
 import io.legado.app.help.CrashHandler
@@ -50,11 +38,11 @@ import io.legado.app.help.DirectLinkUpload
 import io.legado.app.help.IntentHelp
 import io.legado.app.help.LauncherIconHelp
 import io.legado.app.help.book.BookHelp
+import io.legado.app.help.book.canDeleteLocalSourceFile
 import io.legado.app.help.book.delBookCore
 import io.legado.app.help.book.bookshelfJson
 import io.legado.app.help.book.getRemoteUrl
 import io.legado.app.help.book.effectiveBookSaveDir
-import io.legado.app.help.book.isLocal
 import io.legado.app.help.book.isWebFile
 import io.legado.app.help.book.toggleBookshelfCore
 import io.legado.app.help.config.AppConfig
@@ -65,6 +53,8 @@ import io.legado.app.help.copyToFileAtomically
 import io.legado.app.help.file.AndroidDirAuthorizations
 import io.legado.app.help.i18n.androidAppString
 import io.legado.app.help.toast.Toasters
+import io.legado.app.lib.permission.Permissions
+import io.legado.app.lib.permission.PermissionsCompat
 import io.legado.app.lib.theme.MonetColorExtract
 import io.legado.app.model.BookCover
 import io.legado.app.model.CheckSource
@@ -83,18 +73,14 @@ import io.legado.app.ui.book.import.local.ImportBookShared
 import io.legado.app.ui.book.import.local.ImportBookViewModel
 import io.legado.app.ui.book.info.WebFileFlowTexts
 import io.legado.app.ui.book.info.runWebFileReadFlow
-import io.legado.app.ui.book.manage.reportLocalBookSourceFileDeleteFailure
+import io.legado.app.ui.book.manage.reportBookshelfFailure
 import io.legado.app.ui.book.read.config.FontItem
 import io.legado.app.ui.book.read.config.saveFontBytesToInternalDir
 import io.legado.app.ui.book.source.BookSourceSort
 import io.legado.app.ui.book.source.manage.BookSourceViewModel
 import io.legado.app.ui.book.source.manage.selectedSourcesJson
-import io.legado.app.ui.compose.component.AppCheckbox
 import io.legado.app.ui.compose.dialogs.alert
 import io.legado.app.ui.compose.dialogs.selector
-import io.legado.app.ui.compose.platform.rememberString
-import io.legado.app.ui.compose.theme.AppTheme
-import io.legado.app.ui.compose.theme.AppTheme.DesignTokens
 import io.legado.app.ui.config.MODE_EDIT_CONFIG
 import io.legado.app.ui.config.MODE_EDIT_PREFS
 import io.legado.app.ui.config.MODE_NEW_CONFIG
@@ -134,6 +120,7 @@ import io.legado.app.utils.externalCache
 import io.legado.app.utils.externalFiles
 import io.legado.app.utils.find
 import io.legado.app.utils.getClipText
+import io.legado.app.utils.ignoreError
 import io.legado.app.utils.inputStream
 import io.legado.app.utils.isAbsUrl
 import io.legado.app.utils.isContentScheme
@@ -477,16 +464,18 @@ class AndroidPlatformCapabilities(
      * 无浏览器/无应用响应属于设备环境条件 (非本端不变量被破坏), 故 toast 提示而非崩阅读页。
      */
     override fun searchWeb(text: String) {
-        runCatching {
+        try {
             val intent = if (text.isAbsUrl()) {
                 Intent(Intent.ACTION_VIEW).apply { data = text.toUri() }
             } else {
                 Intent(Intent.ACTION_WEB_SEARCH).apply { putExtra(SearchManager.QUERY, text) }
             }
             activity.startActivity(intent)
-        }.onFailure {
-            it.printOnDebug()
-            activity.toastOnUi(it.localizedMessage ?: "ERROR")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            e.printOnDebug()
+            activity.toastOnUi(e.localizedMessage ?: "ERROR")
         }
     }
 
@@ -513,15 +502,17 @@ class AndroidPlatformCapabilities(
         onResult: (String?) -> Unit
     ) {
         activity.lifecycleScope.launch(IO) {
-            runCatching {
+            val url = try {
                 DirectLinkUpload.upLoad(fileName, file, contentType)
-            }.onSuccess { url ->
-                withContext(kotlinx.coroutines.Dispatchers.Main) { onResult(url) }
-            }.onFailure { error ->
-                AppLog.put("上传文件失败\n${error.localizedMessage}", error)
-                activity.toastOnUi(error.localizedMessage ?: error.toString())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                AppLog.put("上传文件失败\n${e.localizedMessage}", e)
+                activity.toastOnUi(e.localizedMessage ?: e.toString())
                 withContext(kotlinx.coroutines.Dispatchers.Main) { onResult(null) }
+                return@launch
             }
+            withContext(kotlinx.coroutines.Dispatchers.Main) { onResult(url) }
         }
     }
 
@@ -531,15 +522,17 @@ class AndroidPlatformCapabilities(
         onError: (String) -> Unit,
     ) {
         activity.lifecycleScope.launch(IO) {
-            runCatching {
+            val result = try {
                 DirectLinkUpload.upLoad("test.json", "{}", "application/json", rule)
-            }.onSuccess { result ->
-                withContext(kotlinx.coroutines.Dispatchers.Main) { onSuccess(result) }
-            }.onFailure { error ->
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
                 withContext(kotlinx.coroutines.Dispatchers.Main) {
-                    onError(error.localizedMessage ?: error.toString())
+                    onError(e.localizedMessage ?: e.toString())
                 }
+                return@launch
             }
+            withContext(kotlinx.coroutines.Dispatchers.Main) { onSuccess(result) }
         }
     }
 
@@ -579,13 +572,23 @@ class AndroidPlatformCapabilities(
         }
     }
 
+    /** 引擎切换后先按旧服务类停播（未运行由内部跳过），再按新配置重取服务类；仅原本运行才重载。 */
+    override fun onTtsEngineChanged() {
+        val wasRun = BaseReadAloudService.isRun
+        val wasPause = BaseReadAloudService.pause
+        ReadAloud.upReadAloudClass()
+        if (wasRun) {
+            ReadAloud.play(App.instance, play = !wasPause)
+        }
+    }
+
     // 对照 app 端 FontSelectDialog.loadFontFiles: pref 字体目录 + externalFiles/font 合并去重排序
     override suspend fun scanFontItems(): List<FontItem> = withContext(IO) {
         val fontRegex = AppPattern.fontFileRegex
         val items = arrayListOf<FontItem>()
         val fontPath = AppConfig.fontFolder
         if (!fontPath.isNullOrBlank()) {
-            runCatching {
+            try {
                 if (fontPath.isContentScheme()) {
                     // 选定的字体目录是 SAF 树引用: 一律用已授权的系统列举 (对照原版 loadFontFiles
                     // 的 FileDoc.list 分支), 不转文件系统路径 —— 只有主存储卷转得出真实路径,
@@ -598,8 +601,10 @@ class AndroidPlatformCapabilities(
                 } else {
                     scanFontDir(items, File(fontPath), fontRegex)
                 }
-            }.onFailure {
-                AppLog.put("字体目录读取失败, 本次只用内置字体目录: $fontPath\n${it.message}")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                AppLog.put("字体目录读取失败, 本次只用内置字体目录: $fontPath\n${e.message}")
             }
         }
         // 对照 getLocalFonts: externalFiles/font
@@ -840,7 +845,9 @@ class AndroidPlatformCapabilities(
         chapters: List<BookChapter>?,
     ) {
         if (inBookshelf) {
-            deleteBook(book, onComplete)
+            // 视频页等无确认框的调用方: 只下架不删源 (与 SharedPlatformCapabilities 同语义);
+            // 详情/阅读/音频页的删源确认统一走 startShelfDelete 的共享确认框
+            delBook(book, false, onComplete)
         } else if (book.isWebFile) {
             // webFile: 下载导入 (候选/确认框由共享阶段呈现), 导入完成后标记已上架
             handleWebFileRead(book, scope, onWaitDialog, stages) { onComplete(true) }
@@ -849,93 +856,56 @@ class AndroidPlatformCapabilities(
             // 与 desktop/iOS/ohos 一致, 避免各端维护多份拷贝
             // onComplete 里调用方要做 pop/dispatch 等 UI 操作, 回主线程 (对照 delBook)
             scope.launch(IO) {
-                runCatching { book.toggleBookshelfCore(false, chapters) }
-                    .onSuccess { activity.runOnUiThread { onComplete(it) } }
-                    .onFailure {
-                        AppLog.put("书架操作失败\n${it.message}", it)
-                        activity.runOnUiThread { onComplete(false) }
-                    }
+                val result = try {
+                    book.toggleBookshelfCore(false, chapters)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    reportBookshelfFailure(book, e, deleting = false)
+                    activity.runOnUiThread { onComplete(false) }
+                    return@launch
+                }
+                activity.runOnUiThread { onComplete(result) }
             }
         }
     }
 
-    // 对照 BookInfoActivity.deleteBook: 下架确认框由本能力面弹 (系统 alert), 勾选值也由它自己取
-    override fun confirmsDeleteBookInCapability(): Boolean = true
+    // 下架确认框/勾选值统一由共享 startShelfDelete 流程处理; 本能力面只执行删除
 
     /**
-     * 下架走本能力面自己的流程: 系统 alert 问一句 → 删记录 → 清正文缓存 + 封面图片缓存 →
-     * 按勾选删本地书源文件 (见 [deleteBook] / [delBook])。
+     * 下架: 删记录 + 清缓存/封面 + 按共享确认传入的 [deleteOriginal] 删本地源文件。
      *
-     * 调用方传来的 [deleteOriginal] 不使用: 弹框后的勾选值才是准的 (初始值同样取自偏好)。
+     * 媒体/漫画目录书与远端引用书没有可删的本地源文件意图, 即使调用方传 true 也按 false 执行。
      */
     override fun deleteBookshelfBook(
         book: Book,
-        @Suppress("UNUSED_PARAMETER") deleteOriginal: Boolean,
+        deleteOriginal: Boolean,
         onComplete: (Boolean?) -> Unit,
     ) {
-        deleteBook(book, onComplete)
-    }
-
-    // 对照 BookInfoActivity.deleteBook: 删除确认弹窗 (本地书带"删除源文件"勾选)
-    private fun deleteBook(book: Book, onComplete: (Boolean?) -> Unit) {
-        if (!AppConfig.bookInfoDeleteAlert) {
-            delBook(book, LocalConfig.deleteBookOriginal, onComplete)
-            return
-        }
-        activity.alert(title = androidAppString("draw"), message = androidAppString("sure_del")) {
-            val deleteFile = mutableStateOf(LocalConfig.deleteBookOriginal)
-            if (book.isLocal) {
-                customView {
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .toggleable(
-                                value = deleteFile.value,
-                                role = Role.Checkbox,
-                                onValueChange = { deleteFile.value = it },
-                            )
-                            .padding(vertical = DesignTokens.spacingDefault),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(DesignTokens.spacingMd),
-                    ) {
-                        AppCheckbox(checked = deleteFile.value, onCheckedChange = null)
-                        Text(
-                            rememberString("delete_book_file"),
-                            color = AppTheme.colors.primaryText
-                        )
-                    }
-                }
-            }
-            yesButton {
-                if (book.isLocal) LocalConfig.deleteBookOriginal = deleteFile.value
-                delBook(book, LocalConfig.deleteBookOriginal, onComplete)
-            }
-            noButton()
-        }
+        delBook(book, deleteOriginal && book.canDeleteLocalSourceFile(), onComplete)
     }
 
     // 对照 BookInfoViewModel.delBook (BaseReadViewModel): 删章节/DB + 清缓存 + 本地书删原文件
     private fun delBook(book: Book, deleteOriginal: Boolean, onComplete: (Boolean?) -> Unit) {
         activity.lifecycleScope.launch(IO) {
-            runCatching {
+            try {
                 // 删章节/删书/标记 notShelf/本地源文件走 shared 统一核心 delBookCore
                 book.delBookCore(deleteOriginal)
                 // 正文缓存
                 BookHelp.clearCache(book)
                 // 封面缓存 (对照 BaseReadViewModel.delBook; MultiDiskCache.remove 传裸 url 即双区双删)
-                runCatching {
+                ignoreError {
                     val cache = coil3.SingletonImageLoader.get(activity).diskCache
                     book.coverUrl?.let { cache?.remove(it) }
                 }
-            }.onSuccess { activity.runOnUiThread { onComplete(null) } }
-                .onFailure { e ->
-                    AppLog.put("删除书籍失败\n${e.message}", e)
-                    // 只有源文件没删掉才是"库里已删、文件还在" (见 delBookCore), 与书架删除同一文案
-                    if (e is LocalBookSourceFileDeleteException) {
-                        reportLocalBookSourceFileDeleteFailure(book, e)
-                    }
-                    activity.runOnUiThread { onComplete(false) }
-                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                reportBookshelfFailure(book, e, deleting = true)
+                activity.runOnUiThread { onComplete(false) }
+                return@launch
+            }
+            activity.runOnUiThread { onComplete(null) }
         }
     }
 
@@ -1021,8 +991,6 @@ class AndroidPlatformCapabilities(
                     ?: throw NoStackTraceException("未配置webDav")
                 AndroidDirAuthorizations.ensureBookFileUsage(book)
                 bookWebDav.upload(book)
-                book.lastCheckTime = System.currentTimeMillis()
-                book.save()
                 activity.runOnUiThread {
                     activity.toastOnUi("上传成功")
                     success?.invoke()
@@ -1417,11 +1385,16 @@ class AndroidPlatformCapabilities(
     override val monetColorExtractSupported: Boolean
         get() = MonetColorExtract.isSupported()
 
-    // 一键取当前壁纸主色派生日/夜主题色; 取不到时 toast 且不改任何状态 (含主题 pref/刷新)
+    // 一键取当前壁纸主色派生日/夜派生色层; 取不到时 toast 且不改任何状态 (含派生色层/刷新)
     override fun applyMonetColorFromWallpaper() {
         MonetColorExtract.applyFromWallpaper(activity) {
             activity.toastOnUi(androidAppString("monet_color_extract_failed"))
         }
+    }
+
+    // 关闭跟随: 注销监听 + 清派生色层, 主题回落到用户主题色 (由既有刷新管线重算)
+    override fun disableMonetColorFollow() {
+        MonetColorExtract.disableFollow(activity)
     }
 
     // 换桌面图标 (对照 master ThemeConfigFragment: launcherIcon -> LauncherIconHelp.changeIcon):
@@ -1438,12 +1411,41 @@ class AndroidPlatformCapabilities(
     // 安卓音频播放有 DSP offload, 与 PCM 能量拦截互斥, 辉光开关只在本端显示
     override val audioEnergyGlowSupported: Boolean get() = true
 
+    // 桌面歌词浮窗挂音频服务的 TYPE_APPLICATION_OVERLAY 窗口 (需系统悬浮窗权限)
+    override val audioLyricOverlaySupported: Boolean get() = true
+
+    override fun hasAudioLyricOverlayPermission(): Boolean = Settings.canDrawOverlays(activity)
+
+    override fun requestAudioLyricOverlayPermission(
+        onResult: (Boolean) -> Unit,
+    ): () -> Unit {
+        if (Settings.canDrawOverlays(activity)) {
+            onResult(true)
+            return {}
+        }
+        // 走既有权限通道 (可见音频页发起, 拒绝/取消都只回报 false)
+        val compat = PermissionsCompat.Builder()
+            .addPermissions(Permissions.SYSTEM_ALERT_WINDOW)
+            .rationale(androidAppString("audio_lyric_overlay_permission_rationale"))
+            .requestOnce()
+            .onGranted { onResult(true) }
+            .onDenied { onResult(false) }
+            .onError { onResult(false) }
+            .request()
+        return { compat.cancel() }
+    }
+
     // 框架的模糊修饰符仅在 Android 12 (API 31) 起的 RenderEffect 上有实现, 更低版本直接忽略
     override val drawBlurSupported: Boolean get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
 
     // 以下几项均为安卓独有能力, 其余端无消费方 (其他设置里相应条目自动隐藏)
     // Cronet: App.onCreate registerAndroidCronetProvider 注册了 CronetProvider
     override val cronetSupported: Boolean get() = true
+
+    // 自动 PiP: 系统手势自动进入仅 Android 12+ 可用,且设备必须声明 PiP 功能
+    override val autoPipSupported: Boolean
+        get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            App.instance.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
 
     // 预测式返回: 系统自 API 34 起给跟手进度, 页面级返回回调在开关打开时让位给根层接管
     override val predictiveBackSupported: Boolean get() = true
@@ -1456,7 +1458,7 @@ class AndroidPlatformCapabilities(
         App.instance.restart()
     }
 
-    // 媒体按键: MediaButtonReceiver 读 mediaButtonOnExit / readAloudByMediaButton
+    // 媒体按键: MediaButtonReceiver 读 readAloudByMediaButton
     override val mediaButtonSupported: Boolean get() = true
 
     // 音频焦点: AudioFocusController 真抢焦点 (ignoreAudioFocus 短路它)
@@ -1680,31 +1682,6 @@ class AndroidPlatformCapabilities(
                 withContext(IO) { appDb.bookDao.insert(book) }
             }
             AppNavigatorProviders.get().push(book.toReadRoute())
-        }
-    }
-
-    // 对照 RemoteBookActivity.startRead 的 archive 分支 + showRemoteBookDownloadAlert:
-    // 默认书籍目录里找已下载的压缩包, 没有就弹确认框由调用方重新下载后重试
-    override fun startReadRemoteArchive(
-        fileName: String,
-        scope: CoroutineScope,
-        stages: ImportStageHost,
-        onNeedDownload: () -> Unit,
-    ) {
-        val treeUri = AppConfig.defaultBookTreeUri
-        val archiveDoc = treeUri?.let { FileDoc.fromUri(it.toUri(), true).find(fileName) }
-        if (archiveDoc == null) {
-            // 缺包确认: 阶段归本页请求 (与 openArchiveBook 同一机制)
-            scope.launch {
-                val action = stages.confirm(
-                    title = androidAppString("draw"),
-                    message = androidAppString("archive_not_found"),
-                    okText = androidAppString("ok"),
-                )
-                if (action == ImportConfirmAction.Ok) onNeedDownload()
-            }
-        } else {
-            startRead(archiveDoc, scope, stages)
         }
     }
 

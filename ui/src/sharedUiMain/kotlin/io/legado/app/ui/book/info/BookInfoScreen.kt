@@ -1,6 +1,7 @@
 package io.legado.app.ui.book.info
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -37,6 +38,7 @@ import androidx.compose.material.IconButton
 import androidx.compose.material.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
@@ -49,6 +51,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.Placeholder
@@ -63,8 +67,12 @@ import androidx.compose.ui.unit.sp
 import com.fleeksoft.ksoup.Ksoup
 import com.fleeksoft.ksoup.nodes.Element
 import com.fleeksoft.ksoup.nodes.TextNode
+import io.legado.app.constant.BookType
 import io.legado.app.data.entities.Book
+import io.legado.app.data.entities.BookSource
+import io.legado.app.help.book.isLocalTxt
 import io.legado.app.help.book.isVideo
+import io.legado.app.help.book.isMediaDirBook
 import io.legado.app.help.book.isWebFile
 import io.legado.app.ui.compose.component.AppDropdownMenu
 import io.legado.app.ui.compose.component.AppFilletTextButton
@@ -82,14 +90,12 @@ import io.legado.app.ui.compose.platform.platformStatusBarHeight
 import io.legado.app.ui.compose.platform.platformStatusBarPadding
 import io.legado.app.ui.compose.theme.AppTheme
 import io.legado.app.ui.compose.theme.AppTheme.DesignTokens
+import io.legado.app.ui.reader.ReaderImageActionMenu
 import io.legado.app.utils.ColorUtils
 import io.legado.app.utils.splitNotBlank
 import legado.ui.generated.resources.Res
 import legado.ui.generated.resources.allow_update
-import legado.ui.generated.resources.author
 import legado.ui.generated.resources.book_info
-import legado.ui.generated.resources.book_intro
-import legado.ui.generated.resources.book_name
 import legado.ui.generated.resources.clear_cache
 import legado.ui.generated.resources.copy_book_url
 import legado.ui.generated.resources.copy_toc_url
@@ -112,7 +118,6 @@ import legado.ui.generated.resources.set_book_variable
 import legado.ui.generated.resources.set_source_variable
 import legado.ui.generated.resources.share
 import legado.ui.generated.resources.split_long_chapter
-import legado.ui.generated.resources.to_top
 import legado.ui.generated.resources.upload_to_remote
 import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.compose.resources.stringResource
@@ -133,10 +138,10 @@ import org.jetbrains.compose.resources.stringResource
  *
  * String key (string):
  *   - book_info / edit / share / more_menu (已存在) / bg_image
- *   - upload_to_remote / download_to_local / to_top / login / review
+ *   - upload_to_remote / download_to_local / login / review
  *   - set_source_variable / set_book_variable / copy_book_url / copy_toc_url
  *   - allow_update / split_long_chapter (已存在) / clear_cache / log (已存在)
- *   - book_name / author / loading / read_dur_progress / other / book_intro
+ *   - loading / read_dur_progress / other
  *   - remove_from_bookshelf / add_to_bookshelf / reading
  *
  * Color key (color):
@@ -149,10 +154,7 @@ import org.jetbrains.compose.resources.stringResource
  *     → blurCoverBgSlot: @Composable (Modifier) -> Unit
  *   - InfoCover 中的封面渲染 (原 app 端 ShelfCover)
  *     → coverSlot: @Composable (Book?, Modifier) -> Unit (现默认 SharedBookCover)
- *   - IntroImage: Glide + asBitmap + CustomTarget<Bitmap>
- *     → introImageSlot: @Composable (src: String, onClick: () -> Unit) -> Unit
  */
-
 /**
  * 书籍详情页展示状态。
  *
@@ -168,10 +170,11 @@ import org.jetbrains.compose.resources.stringResource
  * - [isLandscape] / [useDevFeat] / [isDarkTheme] / [isEInkMode]: 由路由层计算后传入
  *   (useDevFeat = bookInfoHorizontalLayout && !isVideo && !isLandscape;
  *   isEInkMode 时模糊封面背景与取色均跳过, 回退主题文字色)
- * - [menuState]: 溢出菜单显隐控制状态 (对照原 onMenuOpened 内联求值)
+ * - [bookSource]: 与 [book] 一起用于展开时计算菜单可见性
  */
 data class BookInfoUiState(
-    val book: Book?,
+    val book: Book,
+    val bookSource: BookSource? = null,
     val bookTick: Int,
     val coverTick: Int,
     /** 正在刷新 (下拉/菜单/F5/事件触发): 只驱动指示器, 不清已有文案 (与"未加载完"分开) */
@@ -185,21 +188,6 @@ data class BookInfoUiState(
     val useDevFeat: Boolean,
     val isDarkTheme: Boolean,
     val isEInkMode: Boolean = false,
-    val menuState: BookInfoMenuState,
-)
-
-/** 溢出菜单项显隐控制 (对照原 onMenuOpened 内联求值的可见性条件) */
-data class BookInfoMenuState(
-    val isLocal: Boolean,              // book?.origin == BookType.localTag
-    val isWebDav: Boolean,             // book?.origin?.startsWith(BookType.webDavTag)
-    val hasSource: Boolean,            // vm.curBookSource != null
-    val sourceHasLogin: Boolean,       // vm.curBookSource?.hasLogin() == true
-    val sourceHasReviewRule: Boolean,  // vm.curBookSource?.reviewRule?.reviewUrl 非空
-    val canUpdate: Boolean,            // book?.canUpdate ?: true
-    val isLocalTxt: Boolean,           // book?.isLocalTxt == true
-    val splitLongChapter: Boolean,     // book?.config.splitLongChapter
-    val bookUrl: String?,              // book?.bookUrl (用于复制)
-    val tocUrl: String?,               // book?.tocUrl  (用于复制)
 )
 
 /**
@@ -219,7 +207,6 @@ interface BookInfoUiActions {
     fun onRefresh()
     fun onUploadBook()
     fun onDownloadToLocal()
-    fun onTopBook()
     fun onLogin()
     fun onOpenCommentDialog()
     fun onSetSourceVariable()
@@ -265,10 +252,10 @@ val LocalBookInfoActions = compositionLocalOf<BookInfoUiActions> {
  * 竖屏=模糊封面背景+纵向头部(bookInfoHorizontalLayout 时横向)，横屏=左右分栏。
  *
  * 下沉自 app 端原 `BookInfoScreen(activity: BookInfoActivity)`，将 `BookInfoActivity`
- * 直接依赖拆为 [state] (展示状态) + [actions] (交互回调) + 三个 slot (Android 专属
- * Glide/AndroidView 注入)，去除 Android `Context` / `AppConfig` / `activity` 依赖。
+ * 直接依赖拆为 [state] (展示状态) + [actions] (交互回调) + 两个 slot (模糊背景由平台注入,
+ * 封面渲染委托 `LocalBookCoverSlot`)，去除 Android `Context` / `AppConfig` / `activity` 依赖。
  *
- * 视觉/布局/动画/手势/状态管理完全与 app 端原版一致 (宽高/边距/颜色/层级)。
+ * 视觉/布局/动画/手势/状态管理对照 app 端原版 (简介图未出图时的占位属本仓新增, 原版无占位)。
  *
  * @param blurCoverBgSlot 模糊封面背景 (位图模糊 + 绘制期压暗/渐变蒙版, L3)
  *   - 调用方传入 modifier 已经包含尺寸约束 (fillMaxSize / fillMaxWidth+height(300.dp))
@@ -276,8 +263,6 @@ val LocalBookInfoActions = compositionLocalOf<BookInfoUiActions> {
  * @param coverSlot 书籍封面 (默认 SharedBookCover)
  *   - 调用方传入的 modifier 已包含 height(144.dp)/clip/background/clickable
  *   - slot 内部自行从 state 读 coverTick/inBookshelf 等
- * @param introImageSlot 简介内整宽图 (Glide + CustomTarget<Bitmap>, L3)
- *   - 调用方只传 src 和点击回调, slot 内部自行处理加载与渲染
  * @param onBlurCoverPaintedChange 模糊封面背景是否已绘制: 由本页面按 slot 的绘制事实上报,
  *   路由层据此定页顶状态栏图标明暗
  */
@@ -287,7 +272,6 @@ fun BookInfoScreen(
     actions: BookInfoUiActions,
     blurCoverBgSlot: @Composable (Modifier, Boolean) -> Unit,
     coverSlot: @Composable (Book?, Modifier) -> Unit,
-    introImageSlot: @Composable (String, () -> Unit) -> Unit,
     /**
      * 模糊封面背景是否已绘制。页面按它定状态栏图标明暗 (原版该分支页顶是深色封面背景,
      * 图标必须用浅色), 故由路由层据本回调下发给窗口。
@@ -301,7 +285,7 @@ fun BookInfoScreen(
     // 取色来自平台 slot 上报的已加载封面位图 (共用同一次加载, 不另发请求, 见 [LocalCoverLoaded]):
     // 换书或切横竖时先清空采样, 避免沿用上一份结论。
     // E-Ink 与竖向分支下 slot 不加载封面, 回调不会触发, 采样自然为空
-    val cover = state.book?.getDisplayCover()
+    val cover = state.book.getDisplayCover()
     var coverRegions by remember(cover, state.isLandscape) { mutableStateOf<CoverRegions?>(null) }
     val onCoverLoaded: (ImageBitmap) -> Unit = remember(state.isLandscape) {
         { loaded -> coverRegions = sampleCoverRegions(loaded, state.isLandscape) }
@@ -328,22 +312,47 @@ fun BookInfoScreen(
         blurredCoverPainted -> palette?.topBarFg ?: Color.White
         else -> AppTheme.colors.primaryText
     }
+    // 菜单生命周期绑本页: 返回/旋转等任何摘除路径都要关掉它, 否则浮层会留在下一屏
+    DisposableEffect(Unit) {
+        onDispose { ReaderImageActionMenu.dismiss() }
+    }
     CompositionLocalProvider(
         LocalBookInfoActions provides actions,
         LocalBookCoverPalette provides palette,
         LocalBlurCoverPainted provides blurPainted,
         LocalCoverLoaded provides onCoverLoaded,
     ) {
-        if (state.isLandscape) {
-            LandscapeLayout(
-                state, actions, titleColor,
-                blurCoverBgSlot, coverSlot, introImageSlot,
-            )
-        } else {
-            PortraitLayout(
-                state, actions, titleColor,
-                blurCoverBgSlot, coverSlot, introImageSlot,
-            )
+        Box(
+            Modifier
+                .fillMaxSize()
+                // 尺寸变化后锚点坐标失效 (桌面缩放/分屏): 直接关菜单, 重新长按即可
+                // (dismiss 幂等, 菜单未开时写入 null 不产生变化通知)
+                .onSizeChanged { ReaderImageActionMenu.dismiss() },
+        ) {
+            if (state.isLandscape) {
+                LandscapeLayout(
+                    state, actions, titleColor,
+                    blurCoverBgSlot, coverSlot,
+                )
+            } else {
+                PortraitLayout(
+                    state, actions, titleColor,
+                    blurCoverBgSlot, coverSlot,
+                )
+            }
+            // 图片长按菜单的取消入口: 阅读页由页内手势层负责点卡外关闭, 详情页没有该层,
+            // 故菜单显示期间铺一层拦截 —— 点空白处只关菜单, 不触发页面动作。
+            // 代价: 菜单开着时本页不可滚动/不可下拉刷新, 与阅读页"手势继续"不同 (对齐原版
+            // 浮动 ActionMode 吞外部触摸并关闭的行为)。
+            if (ReaderImageActionMenu.request != null) {
+                Box(
+                    Modifier
+                        .matchParentSize()
+                        .pointerInput(Unit) {
+                            detectTapGestures { ReaderImageActionMenu.dismiss() }
+                        },
+                )
+            }
         }
     }
 }
@@ -355,7 +364,6 @@ private fun PortraitLayout(
     titleColor: Color,
     blurCoverBgSlot: @Composable (Modifier, Boolean) -> Unit,
     coverSlot: @Composable (Book?, Modifier) -> Unit,
-    introImageSlot: @Composable (String, () -> Unit) -> Unit,
 ) {
     val pullState = rememberPullToRefreshState()
     val isRefreshing = state.refreshing
@@ -391,7 +399,7 @@ private fun PortraitLayout(
                         ActionsRow(state, actions, Modifier.padding(horizontal = DesignTokens.spacingDefault))
                         KindsSection(state, actions, Modifier.padding(horizontal = DesignTokens.spacingDefault))
                         IntroSection(
-                            state, actions, introImageSlot,
+                            state, actions,
                             Modifier.padding(start = DesignTokens.spacingLg, end = DesignTokens.spacingDefault, bottom = DesignTokens.spacingDefault),
                         )
                         // 底部按钮悬浮，滚动内容留出等高空间(原 scrollView bottom padding)
@@ -419,7 +427,6 @@ private fun LandscapeLayout(
     titleColor: Color,
     blurCoverBgSlot: @Composable (Modifier, Boolean) -> Unit,
     coverSlot: @Composable (Book?, Modifier) -> Unit,
-    introImageSlot: @Composable (String, () -> Unit) -> Unit,
 ) {
     Row(Modifier.fillMaxSize()) {
         // 左半:模糊背景铺满 + 标题栏 + 居中头部
@@ -468,7 +475,7 @@ private fun LandscapeLayout(
                     Spacer(Modifier.height(platformStatusBarHeight()))
                     ActionsRow(state, actions, Modifier)
                     KindsSection(state, actions, Modifier)
-                    IntroSection(state, actions, introImageSlot, Modifier.padding(start = DesignTokens.spacingDefault, bottom = DesignTokens.spacingDefault))
+                    IntroSection(state, actions, Modifier.padding(start = DesignTokens.spacingDefault, bottom = DesignTokens.spacingDefault))
                     Spacer(Modifier.height(64.dp))
                     Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
                 }
@@ -548,30 +555,30 @@ private fun InfoOverflowMenu(
         }
         AppDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             // 展开时求值可见性,对照 onMenuOpened
-            val menu = state.menuState
+            val book = state.book
+            val source = state.bookSource
             val dismiss = { expanded = false }
-            // 刷新: 等价下拉刷新 (onRefresh), 无下拉手势的端 (如桌面) 走此入口
-            MenuItem(rememberString("refresh")) { dismiss(); actions.onRefresh() }
-            if (menu.isLocal) {
+            // WebDAV 也算 isLocal，单文件上传和下载须按实际来源区分。
+            val singleFile = !book.isVideo && !book.isMediaDirBook
+            if (singleFile && book.origin == BookType.localTag) {
                 MenuItem(stringResource(Res.string.upload_to_remote)) {
                     dismiss(); actions.onUploadBook()
                 }
             }
-            if (menu.isWebDav) {
+            if (singleFile && book.origin.startsWith(BookType.webDavTag)) {
                 MenuItem(stringResource(Res.string.download_to_local)) {
                     dismiss(); actions.onDownloadToLocal()
                 }
             }
-            MenuItem(stringResource(Res.string.to_top)) { dismiss(); actions.onTopBook() }
-            if (menu.sourceHasLogin) {
+            if (source?.hasLogin() == true) {
                 MenuItem(stringResource(Res.string.login)) { dismiss(); actions.onLogin() }
             }
-            if (menu.sourceHasReviewRule) {
+            if (!source?.reviewRule?.reviewUrl.isNullOrBlank()) {
                 MenuItem(stringResource(Res.string.review)) {
                     dismiss(); actions.onOpenCommentDialog()
                 }
             }
-            if (menu.hasSource) {
+            if (source != null) {
                 MenuItem(stringResource(Res.string.set_source_variable)) {
                     dismiss(); actions.onSetSourceVariable()
                 }
@@ -580,20 +587,20 @@ private fun InfoOverflowMenu(
                 }
             }
             MenuItem(stringResource(Res.string.copy_book_url)) {
-                dismiss(); menu.bookUrl?.let { actions.onCopyBookUrl() }
+                dismiss(); actions.onCopyBookUrl()
             }
             MenuItem(stringResource(Res.string.copy_toc_url)) {
-                dismiss(); menu.tocUrl?.let { actions.onCopyTocUrl() }
+                dismiss(); actions.onCopyTocUrl()
             }
-            if (menu.hasSource) {
-                CheckMenuItem(stringResource(Res.string.allow_update), menu.canUpdate) {
+            if (source != null) {
+                CheckMenuItem(stringResource(Res.string.allow_update), book.canUpdate) {
                     dismiss(); actions.onToggleCanUpdate()
                 }
             }
-            if (menu.isLocalTxt) {
+            if (book.isLocalTxt) {
                 CheckMenuItem(
                     stringResource(Res.string.split_long_chapter),
-                    menu.splitLongChapter,
+                    book.readConfig?.splitLongChapter ?: true,
                 ) {
                     dismiss(); actions.onToggleSplitLongChapter()
                 }
@@ -683,7 +690,7 @@ private fun TopSectionHorizontal(
 private fun NameText(state: BookInfoUiState, align: TextAlign, maxLines: Int) {
     val actions = LocalBookInfoActions.current
     Text(
-        text = state.book?.name ?: stringResource(Res.string.book_name),
+        text = state.book.name,
         // 封面取色生效时按共享亮暗判定映射 primaryText 昼夜对, 否则随主题
         color = LocalBookCoverPalette.current?.nameFg ?: AppTheme.colors.primaryText,
         fontSize = 20.sp,
@@ -741,7 +748,7 @@ private fun InfoCover(
     val actions = LocalBookInfoActions.current
     val book = state.book
     // 对照原 View 版 onMeasure: 高固定 144dp, 宽按比例反推 (视频 16:9, 小说 3:4)
-    val coverRatio = if (book?.isVideo == true) 16f / 9f else 3f / 4f
+    val coverRatio = if (book.isVideo) 16f / 9f else 3f / 4f
     // align/padding 留在父节点: 共享端点由 SharedBookCover 统一挂在它收到的链首,
     // 与封面同一 LayoutNode 的 padding 会被算进共享元素的起止盒 (起手矩形比可见封面大 8dp)
     Box(modifier) {
@@ -773,7 +780,7 @@ private fun ActionsRow(
         AuthorActionCell(state, actions, Modifier.weight(1f))
         ActionCell(
             iconKey = "ic_web_outline",
-            text = book?.originName.orEmpty(),
+            text = book.originName,
             modifier = Modifier.weight(1f),
             onClick = { actions.onOriginClick() },
             onLongClick = { actions.onOriginLongClick() },
@@ -784,7 +791,7 @@ private fun ActionsRow(
             modifier = Modifier.weight(1f),
             onClick = { actions.onGroupClick() },
         )
-        if (book?.isWebFile != true) {
+        if (!book.isWebFile) {
             ActionCell(
                 iconKey = "ic_folder_open",
                 text = state.tocText ?: stringResource(Res.string.loading),
@@ -805,11 +812,10 @@ private fun AuthorActionCell(
     Box(modifier) {
         ActionCell(
             iconKey = "ic_author",
-            text = state.book?.getRealAuthor() ?: stringResource(Res.string.author),
+            text = state.book.getRealAuthor(),
             modifier = Modifier.fillMaxWidth(),
             onClick = {
-                val book = state.book
-                val authors = book?.author?.splitNotBlank("\n") ?: return@ActionCell
+                val authors = state.book.author.splitNotBlank("\n")
                 when {
                     authors.isEmpty() -> Unit
                     authors.size == 1 -> actions.onSearchAuthor(authors[0], true)
@@ -817,7 +823,7 @@ private fun AuthorActionCell(
                 }
             },
             onLongClick = {
-                state.book?.getRealAuthor()?.let { actions.onSearchAuthor(it, false) }
+                actions.onSearchAuthor(state.book.getRealAuthor(), false)
             },
         )
         AppDropdownMenu(
@@ -883,7 +889,7 @@ private fun KindsSection(
 ) {
     val otherLabel = stringResource(Res.string.other)
     val groups = remember(state.bookTick) {
-        buildKindGroups(state.book?.kind, otherLabel)
+        buildKindGroups(state.book.kind, otherLabel)
     }
     if (groups.isEmpty()) return
     Column(modifier.padding(bottom = DesignTokens.spacingDefault)) {
@@ -945,14 +951,15 @@ private class IntroImagePart(val src: String, val onclick: String? = null) : Int
 private fun IntroSection(
     state: BookInfoUiState,
     actions: BookInfoUiActions,
-    introImageSlot: @Composable (String, () -> Unit) -> Unit,
     modifier: Modifier,
 ) {
-    val intro = state.book?.getDisplayIntro()
-    if (intro.isNullOrBlank() || !intro.contains('<')) {
+    val intro = state.book.getDisplayIntro()
+    // 原版对空简介直接置空文本 (不留占位标题), 这里同样不渲染整段
+    if (intro.isNullOrBlank()) return
+    if (!intro.contains('<')) {
         SelectionContainer(modifier.fillMaxWidth()) {
             Text(
-                text = intro ?: stringResource(Res.string.book_intro),
+                text = intro,
                 color = AppTheme.colors.secondaryText,
                 fontSize = 14.sp,
             )
@@ -968,9 +975,9 @@ private fun IntroSection(
                     is IntroImagePart -> {
                         // 源站自定义 onclick: 与 button 同通道执行 evalJS; 无则查看大图
                         if (!part.onclick.isNullOrBlank()) {
-                            introImageSlot(part.src) { actions.onDispatchIntroAction(part.onclick) }
+                            SharedIntroImage(part.src) { actions.onDispatchIntroAction(part.onclick) }
                         } else {
-                            introImageSlot(part.src) { actions.onShowPhoto(part.src) }
+                            SharedIntroImage(part.src) { actions.onShowPhoto(part.src) }
                         }
                     }
                 }

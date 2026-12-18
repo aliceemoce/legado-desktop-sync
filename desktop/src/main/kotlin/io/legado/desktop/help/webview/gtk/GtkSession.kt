@@ -1,13 +1,17 @@
 package io.legado.desktop.help.webview.gtk
 
+import com.sun.jna.Native
 import com.sun.jna.Pointer
 import io.legado.app.constant.AppLog
+import io.legado.app.utils.ignoreError
+import kotlinx.coroutines.CancellationException
 import io.legado.app.exception.NoStackTraceException
 import io.legado.app.help.getUserAgent
 import io.legado.desktop.help.webview.WebViewFetchRequest
 import io.legado.desktop.help.webview.gtk.GtkLibs.GErrorRef
 import io.legado.desktop.help.webview.gtk.GtkLibs.GTK_ORIENTATION_VERTICAL
 import io.legado.desktop.help.webview.gtk.GtkLibs.GTK_WINDOW_TOPLEVEL
+import java.io.IOException
 
 /**
  * 一个 WebKitGTK 会话: 隐藏窗口 (无头抓取) 或可见窗口 (登录/验证) + WebKitWebView +
@@ -79,8 +83,11 @@ internal class GtkSession private constructor(
      */
     var onResourceStarted: ((url: String, headers: () -> Map<String, String>) -> Unit)? = null
 
-    /** 窗口关闭回调 (用户点 X / 页面 window.close()/destroy), 触发句柄 close 语义。 */
+    /** 窗口关闭回调 (用户点 X / destroy), 触发句柄 close 语义。 */
     var onClosed: (() -> Unit)? = null
+
+    /** 页面调用 window.close() 的回调 (页面仍存活, 调用方先回传结果再关窗)。 */
+    var onPageCloseRequested: (() -> Unit)? = null
 
     /** 页面元素全屏状态变化回调 (GTK 线程), 对应 WebKitWebView::fullscreen-changed。 */
     var onFullscreenChanged: ((Boolean) -> Unit)? = null
@@ -175,33 +182,39 @@ internal class GtkSession private constructor(
                 }
             }
         }
-        runCatching { soup.soup_message_headers_foreach(headers, cb, null) }
+        try {
+            soup.soup_message_headers_foreach(headers, cb, null)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            AppLog.put("GTK 读取请求头失败", e)
+        }
         return result
     }
 
     private val closeCb = object : GtkLibs.WebViewCloseCallback {
         override fun invoke(view: Pointer, userData: Pointer?): Int {
-            runCatching { onClosed?.invoke() }
+            ignoreError { onPageCloseRequested?.invoke() ?: onClosed?.invoke() }
             return 0
         }
     }
 
     private val deleteEventCb = object : GtkLibs.DeleteEventCallback {
         override fun invoke(widget: Pointer, event: Pointer, userData: Pointer?): Int {
-            runCatching { onClosed?.invoke() }
+            ignoreError { onClosed?.invoke() }
             return 0 // FALSE: 允许 GTK 默认销毁, destroy 信号兜底清理
         }
     }
 
     private val destroyCb = object : GtkLibs.NotifyCallback {
         override fun invoke(obj: Pointer, pspec: Pointer, userData: Pointer?) {
-            runCatching { onClosed?.invoke() }
+            ignoreError { onClosed?.invoke() }
         }
     }
 
     private val fullscreenChangedCb = object : GtkLibs.FullscreenChangedCallback {
         override fun invoke(view: Pointer, fullscreen: Int, userData: Pointer?) {
-            runCatching { onFullscreenChanged?.invoke(fullscreen != 0) }
+            ignoreError { onFullscreenChanged?.invoke(fullscreen != 0) }
         }
     }
 
@@ -260,7 +273,7 @@ internal class GtkSession private constructor(
                 null
             )
             // 证书错误放行 (等价 Android SslErrorHandler.proceed); 旧版无此信号时无害
-            runCatching {
+            ignoreError {
                 GtkLibs.gobject.g_signal_connect(
                     view, "load-failed-with-tls-errors", session.tlsErrorCb, null
                 )
@@ -283,17 +296,27 @@ internal class GtkSession private constructor(
 
         /** 兼容 2.38 (get_web_context) 与 2.42+ (get_context) 的符号名。 */
         private fun getWebContext(view: Pointer): Pointer? {
-            runCatching { return GtkLibs.webkit.webkit_web_view_get_context(view) }
-                .onFailure { /* 老版本无此符号 */ }
+            try {
+                return GtkLibs.webkit.webkit_web_view_get_context(view)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                // 老版本无此符号
+            }
             return runCatching { GtkLibs.webkit.webkit_web_view_get_web_context(view) }.getOrNull()
         }
     }
 
     // ==================== 生命周期 ====================
 
+    /** 停止页面加载 (导航不再继续写 cookie; GTK 线程)。 */
+    fun stopLoading() {
+        GtkLibs.webkit.webkit_web_view_stop_loading(view)
+    }
+
     /** 销毁窗口 (级联销毁 WebView, 幂等由 closedOnce 保证; GTK 线程)。 */
     fun destroy() {
-        window?.let { runCatching { GtkLibs.gtk.gtk_widget_destroy(it) } }
+        window?.let { ignoreError { GtkLibs.gtk.gtk_widget_destroy(it) } }
     }
 
     // ==================== 加载 ====================
@@ -317,15 +340,18 @@ internal class GtkSession private constructor(
      */
     fun applySnifferSettings() {
         val settings = GtkLibs.webkit.webkit_web_view_get_settings(view)
-        runCatching {
+        ignoreError {
             GtkLibs.webkit.webkit_settings_set_media_playback_requires_user_gesture(settings, 0)
         }
-        runCatching { GtkLibs.webkit.webkit_settings_set_auto_load_images(settings, 0) }
+        ignoreError { GtkLibs.webkit.webkit_settings_set_auto_load_images(settings, 0) }
     }
 
-    /** 对应 app 端 load(): 先对齐 UA (按 UA 绑定的 cookie 换到 HTTP 侧才有效), html 优先, 否则加载 url。 */
-    fun start(request: WebViewFetchRequest) {
-        setUserAgent(request.headerMap.getUserAgent())
+    /** 对应 app 端 load(): html 优先, 否则加载 url (带 headerMap); UA 用 [userAgent]。 */
+    fun start(
+        request: WebViewFetchRequest,
+        userAgent: String = request.headerMap.getUserAgent(),
+    ) {
+        setUserAgent(userAgent)
         val html = request.html
         when {
             !html.isNullOrEmpty() -> loadHtml(html, request.url)
@@ -361,12 +387,18 @@ internal class GtkSession private constructor(
                 return
             }
             headers.forEach { (name, value) ->
-                runCatching { soup.soup_message_headers_replace(messageHeaders, name, value) }
+                try {
+                    soup.soup_message_headers_replace(messageHeaders, name, value)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    AppLog.put("GTK 设置请求头失败: $name", e)
+                }
             }
             GtkLibs.webkit.webkit_web_view_load_request(view, request)
         } finally {
             // load_request 不接管 request 所有权 (transfer none), 自己 unref
-            runCatching { GtkLibs.gobject.g_object_unref(request) }
+            ignoreError { GtkLibs.gobject.g_object_unref(request) }
         }
     }
 
@@ -417,11 +449,12 @@ internal class GtkSession private constructor(
     // ==================== Cookie ====================
 
     /**
-     * 注入 cookie (形如 "k=v; k=v") 到 [domain] (GTK 线程)。
-     * 逐条 add_cookie 并等待完成; 任一失败返回 false。
+     * 注入 cookie (形如 "k=v; k=v") 到 [domain] (GTK 线程): SoupCookie (max_age=-1 会话级)
+     * 构造后逐条 add_cookie 并等待完成; 任一失败返回 false。
      */
     fun addCookies(domain: String, cookie: String, timeoutMs: Long = COOKIE_TIMEOUT): Boolean {
         val manager = cookieManager ?: return false
+        val soup = checkNotNull(GtkLibs.soup)
         var ok = true
         cookie.split(';').forEach { entry ->
             val index = entry.indexOf('=')
@@ -429,7 +462,7 @@ internal class GtkSession private constructor(
             val name = entry.substring(0, index).trim()
             val value = entry.substring(index + 1).trim()
             if (name.isEmpty()) return@forEach
-            val gCookie = GtkLibs.webkit.webkit_cookie_new(name, value, domain, "/", 0.0)
+            val gCookie = soup.soup_cookie_new(name, value, domain, "/", -1)
             val added = GtkLoop.driveAsync(
                 timeoutMs,
                 start = { cb ->
@@ -452,6 +485,7 @@ internal class GtkSession private constructor(
                     result
                 },
             )
+            soup.soup_cookie_free(gCookie)
             if (added != 1) ok = false
         }
         return ok
@@ -460,6 +494,7 @@ internal class GtkSession private constructor(
     /** 取 [url] 域下全部 cookie, 拼 "k=v; k=v"; 无 cookie 返回 null (GTK 线程)。 */
     fun cookies(url: String, timeoutMs: Long = COOKIE_TIMEOUT): String? {
         val manager = cookieManager ?: return null
+        val soup = checkNotNull(GtkLibs.soup)
         return GtkLoop.driveAsync(
             timeoutMs,
             start = { cb ->
@@ -473,24 +508,80 @@ internal class GtkSession private constructor(
                     null
                 } else try {
                     val parts = ArrayList<String>()
-                    var node: Pointer? = list
-                    while (node != null) {
-                        val cookie = node.getPointer(0)
-                        if (cookie != null) {
-                            val name = runCatching { GtkLibs.webkit.webkit_cookie_get_name(cookie) }
-                                .getOrNull()
-                            val value =
-                                runCatching { GtkLibs.webkit.webkit_cookie_get_value(cookie) }
-                                    .getOrNull()
-                            if (!name.isNullOrEmpty()) parts.add("$name=$value")
-                        }
-                        node = GtkLibs.glib.g_list_next(node)
+                    walkCookies(list) { cookie ->
+                        val name = soup.soup_cookie_get_name(cookie)
+                        val value = soup.soup_cookie_get_value(cookie)
+                        if (name.isNotEmpty()) parts.add("$name=$value")
                     }
                     parts.joinToString("; ").takeIf { it.isNotBlank() }
                 } finally {
-                    GtkLibs.glib.g_list_free(list)
+                    freeCookieList(list, soup)
                 }
             },
         )
+    }
+
+    /**
+     * 逐项删除 [url] 域下名为 [name] 的 cookie (get_cookies(url) 匹配范围), 逐项
+     * delete_cookie 并等 finish; 返回删除数 (GTK 线程)。
+     */
+    fun deleteCookies(name: String, url: String, timeoutMs: Long = COOKIE_TIMEOUT): Int {
+        val manager = checkNotNull(cookieManager)
+        val soup = checkNotNull(GtkLibs.soup)
+        return GtkLoop.driveAsync(
+            timeoutMs,
+            start = { cb ->
+                GtkLibs.webkit.webkit_cookie_manager_get_cookies(manager, url, null, cb, null)
+            },
+            produce = { res ->
+                val err = GErrorRef()
+                val list = GtkLibs.webkit.webkit_cookie_manager_get_cookies_finish(manager, res, err)
+                if (list == null) {
+                    GtkLoop.errorMessage(err)?.let { throw IOException(it) }
+                    0
+                } else try {
+                    val targets = ArrayList<Pointer>()
+                    walkCookies(list) { cookie ->
+                        if (soup.soup_cookie_get_name(cookie) == name) targets.add(cookie)
+                    }
+                    targets.sumOf { cookie ->
+                        val result = GtkLoop.driveAsync(
+                            timeoutMs,
+                            start = { cb ->
+                                GtkLibs.webkit.webkit_cookie_manager_delete_cookie(manager, cookie, null, cb, null)
+                            },
+                            produce = { delRes ->
+                                val delErr = GErrorRef()
+                                val ok =
+                                    GtkLibs.webkit.webkit_cookie_manager_delete_cookie_finish(manager, delRes, delErr)
+                                if (ok == 0) {
+                                    throw IOException(GtkLoop.errorMessage(delErr) ?: "WebKitGTK cookie 删除失败")
+                                }
+                                ok
+                            },
+                        )
+                        if (result != 1) throw IOException("WebKitGTK cookie 删除超时")
+                        1
+                    }
+                } finally {
+                    freeCookieList(list, soup)
+                }
+            },
+        ) ?: throw IOException("WebKitGTK cookie 删除超时")
+    }
+
+    /** 逐个 SoupCookie 释放后释放 GList (官方 get_cookies_finish 所有权语义)。 */
+    private fun freeCookieList(list: Pointer, soup: GtkLibs.Soup3) {
+        walkCookies(list) { cookie -> soup.soup_cookie_free(cookie) }
+        GtkLibs.glib.g_list_free(list)
+    }
+
+    /** 遍历 GList<SoupCookie*> 逐项回调。 */
+    private inline fun walkCookies(list: Pointer, action: (Pointer) -> Unit) {
+        var node: Pointer? = list
+        while (node != null) {
+            node.getPointer(0)?.let(action)
+            node = node.getPointer(Native.POINTER_SIZE.toLong())
+        }
     }
 }

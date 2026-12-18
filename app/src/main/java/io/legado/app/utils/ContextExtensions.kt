@@ -17,16 +17,13 @@ import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
-import android.content.res.ColorStateList
 import android.content.res.Configuration
-import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Process
 import android.provider.Settings
 import androidx.annotation.ColorRes
-import androidx.annotation.DrawableRes
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.content.edit
@@ -36,6 +33,7 @@ import io.legado.app.constant.authority
 import io.legado.app.help.IntentHelp
 import io.legado.app.help.i18n.androidAppString
 import io.legado.app.uiModeManager
+import kotlinx.coroutines.CancellationException
 import java.io.File
 import kotlin.system.exitProcess
 
@@ -140,24 +138,11 @@ fun Context.getPrefString(key: String, defValue: String? = null) =
 fun Context.putPrefString(key: String, value: String?) =
     defaultSharedPreferences.edit { putString(key, value) }
 
-fun Context.getPrefStringSet(
-    key: String,
-    defValue: MutableSet<String>? = null,
-): MutableSet<String>? = defaultSharedPreferences.getStringSet(key, defValue)
-
-fun Context.putPrefStringSet(key: String, value: MutableSet<String>) =
-    defaultSharedPreferences.edit { putStringSet(key, value) }
-
 fun Context.removePref(key: String) =
     defaultSharedPreferences.edit { remove(key) }
 
 
 fun Context.getCompatColor(@ColorRes id: Int): Int = ContextCompat.getColor(this, id)
-
-fun Context.getCompatDrawable(@DrawableRes id: Int): Drawable? = ContextCompat.getDrawable(this, id)
-
-fun Context.getCompatColorStateList(@ColorRes id: Int): ColorStateList? =
-    ContextCompat.getColorStateList(this, id)
 
 fun Context.checkSelfUriPermission(uri: Uri, modeFlags: Int): Int =
     checkUriPermission(uri, Process.myPid(), Process.myUid(), modeFlags)
@@ -207,13 +192,18 @@ val Context.navigationBarHeight: Int
     }
 
 fun Context.share(text: String, title: String = androidAppString("share")) {
-    kotlin.runCatching {
+    try {
         val intent = Intent(Intent.ACTION_SEND)
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         intent.putExtra(Intent.EXTRA_SUBJECT, title)
         intent.putExtra(Intent.EXTRA_TEXT, text)
         intent.type = "text/plain"
         startActivity(Intent.createChooser(intent, title))
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Throwable) {
+        toastOnUi(e.localizedMessage ?: "share error")
+        e.printOnDebug()
     }
 }
 
@@ -223,13 +213,18 @@ fun Context.share(file: File, type: String = "text/*", title: String = androidAp
 }
 
 fun Context.share(uri: Uri, type: String = "text/*", title: String = androidAppString("share")) {
-    kotlin.runCatching {
+    try {
         val intent = Intent(Intent.ACTION_SEND)
         intent.type = type
         intent.putExtra(Intent.EXTRA_STREAM, uri)
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         startActivity(Intent.createChooser(intent, title))
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Throwable) {
+        toastOnUi(e.localizedMessage ?: "share error")
+        e.printOnDebug()
     }
 }
 

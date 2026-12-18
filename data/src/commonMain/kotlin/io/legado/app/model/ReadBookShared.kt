@@ -2,37 +2,40 @@ package io.legado.app.model
 
 import io.legado.app.constant.PageAnim
 import io.legado.app.constant.PageAnim.scrollPageAnim
-import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookChapter
 import io.legado.app.data.entities.BookProgress
 import io.legado.app.data.entities.BookSource
+import io.legado.app.help.book.ChapterTocSync
 import io.legado.app.help.book.ContentProcessorProviders
 import io.legado.app.help.book.isImage
+import io.legado.app.help.book.isNotShelf
 import io.legado.app.help.book.isLocal
 import io.legado.app.help.book.isPdf
-import io.legado.app.help.book.isSameNameAuthor
 import io.legado.app.help.book.readSimulating
 import io.legado.app.help.book.simulatedTotalChapterNum
 import io.legado.app.help.config.ReadBookConfigProviders
 import io.legado.app.help.coroutine.IoDispatcher
 import io.legado.app.help.coroutine.mainDispatcher
 import io.legado.app.help.coroutine.runBlockingInScope
+import io.legado.app.model.chapter.ChapterProgressSnapshot
+import io.legado.app.model.chapter.ChapterProgressStore
+import io.legado.app.model.chapter.ChapterProgressWriteGate
 import io.legado.app.ui.book.read.ReadBookEvents
 import io.legado.app.ui.book.read.ReadConfigChange
 import io.legado.app.ui.book.read.page.entities.TextChapterShared
-import io.legado.app.utils.systemCurrentTimeMillis
+import io.legado.app.ui.root.screenModelScope
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.EmptyCoroutineContext
-import kotlin.concurrent.Volatile
 
 /**
  * 跨平台阅读状态核心（app 端 `io.legado.app.model.ReadBook` 单例下沉产物）。
@@ -54,9 +57,18 @@ import kotlin.concurrent.Volatile
 @Suppress("MemberVisibilityCanBePrivate")
 open class ReadBookShared : CoroutineScope {
 
-    /** 对应 app 端 `ReadBook : CoroutineScope by MainScope()` */
-    private val mainScope = CoroutineScope(SupervisorJob() + mainDispatcher)
+    /**
+     * 本书任务父 Job: Main/IO 书级任务都挂在它下, 换书时整树取消并可等真正结束。
+     */
+    private var bookJob = SupervisorJob()
+
+    /** 书级 Main 任务 (对应 app 端 `ReadBook : CoroutineScope by MainScope()`)。 */
+    private var mainScope = newBookScope("阅读书任务", mainDispatcher)
+
     final override val coroutineContext: CoroutineContext get() = mainScope.coroutineContext
+
+    private fun newBookScope(name: String, context: CoroutineContext): CoroutineScope =
+        screenModelScope(name, context, parent = bookJob)
 
     private val platform get() = ReadBookPlatforms.get()
 
@@ -93,6 +105,49 @@ open class ReadBookShared : CoroutineScope {
             chapterListInternal = value
             _chapterList.value = value ?: emptyList()
         }
+
+    /** 已接纳正文对应的章节地址; 目录交换只用它判断当前内容归属。 */
+    var activeChapterUrl: String? = null
+        private set
+
+    /** 普通进度快照的选择意图门禁: 切章/同 URL 重选与普通写入按 owner 串行。 */
+    private val progressWriteGate = ChapterProgressWriteGate()
+
+    /** 目录事务/目录更新读取同一 owner 门禁。 */
+    fun progressGate(): ChapterProgressWriteGate = progressWriteGate
+
+    /** 选择/内容状态变更与进度保存按 owner 在同一门禁内串行。 */
+    fun <T> progressState(block: () -> T): T =
+        progressWriteGate.withLockBlocking(block)
+
+    /** 快照的状态读取在门禁内完成; 落库由快照携带的门禁继续串行。 */
+    fun <T> progressSnapshot(block: () -> T): T = progressWriteGate.withLockBlocking(block)
+
+    /** 旧内容退休: 同一门禁内解除当前章归属, 退休后的普通保存因此取不到快照。 */
+    fun invalidateProgressWrite() = progressState {
+        activeChapterUrl = null
+    }
+
+    /** 新章正文已接纳: 绑定地址并解除旧章删除造成的保存抑制。 */
+    fun acceptActiveChapter(chapterUrl: String) = progressState {
+        acceptActiveChapterLocked(chapterUrl)
+    }
+
+    /** 调用方已持 owner 门禁: 新章选择开始前解除旧章归属 (旧内容在后台仍可显示)。 */
+    fun clearActiveChapterLocked() {
+        activeChapterUrl = null
+    }
+
+    fun acceptActiveChapterLocked(chapterUrl: String) {
+        // 由正文发布路径传入实际章址: 同 URL 的显式重选也是一次新接纳, 必须能解除 stale;
+        // 旧装载任务的迟到发布由装载 Job/排版守卫在调用本函数前拦下, 不在 URL 上做黑名单。
+        activeChapterUrl = chapterUrl
+        // 排版/装载期间目录可能已换位: 按真实章节地址同步到当前目录的新序号,
+        // 不沿用内容对象里的旧序号; 新目录没有该章 (换源换了另一套章节) 就保持库里的序号
+        chapterListValue?.firstOrNull { it.url == chapterUrl }?.let {
+            durChapterIndexValue = it.index
+        }
+    }
 
     private val _durChapterIndex = MutableStateFlow(0)
     val durChapterIndex: StateFlow<Int> = _durChapterIndex.asStateFlow()
@@ -200,8 +255,6 @@ open class ReadBookShared : CoroutineScope {
 
     var isLocalBook = true
 
-    var chapterChanged = false
-
     var msg: String? = null
 
     /* 跳转进度前进度记录 */
@@ -212,8 +265,8 @@ open class ReadBookShared : CoroutineScope {
      */
     var callback: ReadBookCallback? = null
 
-    /** 后台落库用作用域 (进度落库等; 章节装载与预下载在 ReadBookViewModelShared)。 */
-    private val backgroundScope = CoroutineScope(SupervisorJob() + IoDispatcher)
+    /** 书级 IO 任务 (进度落库等; 章节装载与预下载在 ReadBookViewModelShared)。 */
+    private var backgroundScope = newBookScope("阅读书任务IO", IoDispatcher)
 
     // region 平台出口: app 端子类覆盖, 其余端用默认实现
     /**
@@ -224,28 +277,33 @@ open class ReadBookShared : CoroutineScope {
     }
     // endregion
 
-    fun initData(book: Book) {
-        releaseAndCancel()
+    /** 接纳会话提供的工作副本，初始化排版与实际进度。 */
+    fun acceptPreparedBook(
+        book: Book,
+        source: BookSource?,
+        chapters: List<BookChapter>,
+        isContentSwitch: Boolean,
+    ) = progressWriteGate.withLockBlocking {
         val initState = calculateReadBookInitState(
             previousBookUrl = this.bookValue?.bookUrl,
             firstChapterBookUrl = chapterListValue?.firstOrNull()?.bookUrl,
             currentChapterIndex = durChapterIndexValue,
             incomingBook = book,
         )
-        val isDiffBook = initState.isDifferentBook
+        val isDiffBook = isContentSwitch || initState.isDifferentBook
         this.bookValue = book
+        this.bookSourceValue = source
+        applyImageStyle(book, source)
         if (isDiffBook) {
             ReadTimeRecorder.setBook(ReadTimeRecorder.Source.READ_BOOK, book.name)
         }
         if (initState.shouldDropChapterList) {
             chapterListValue = null
         }
-        chapterSize = chapterListValue?.size ?: runBlockingInScope(EmptyCoroutineContext) {
-            AppDbProviders.get().bookChapterDao.getChapterCount(book.bookUrl)
-        }
-        simulatedChapterSize = if (book.readSimulating()) book.simulatedTotalChapterNum()
-        else chapterSize
-        if (initState.shouldResetProgress) {
+        if (isDiffBook) activeChapterUrl = null
+        updateChapterListLocked(chapters)
+        if (isDiffBook || initState.shouldResetProgress) {
+            activeChapterUrl = null
             durChapterIndexValue = initState.chapterIndex
             durChapterPosValue = initState.chapterPosition
             isLocalBook = book.isLocal
@@ -256,38 +314,65 @@ open class ReadBookShared : CoroutineScope {
             ReadBookEvents.postConfig(ReadConfigChange.PAGE_ANIM)
             lastBookProgress = null
             webBookProgressValue = null
-            platform.clearTextFileCache()
         }
 
         ReadBookEvents.postMenuRefresh()
-        upWebBook(book)
         callback?.onBookChanged(book)
     }
 
-    /** 装载新书 / 切书（[initData] 的跨平台入口名，语义完全一致） */
-    fun loadBook(book: Book) = initData(book)
+    /**
+     * 纯内存换内容清理 (Main): 卸旧正文/窗口与旧 Book/书源/目录归属, 只留请求书的轻量显示。
+     * 不登记为已生效内容, 不碰文件/缓存/播放服务。
+     */
+    fun resetContentForSwitch(requestedBook: Book) {
+        progressWriteGate.withLockBlocking {
+        bookValue = requestedBook
+        bookSourceValue = null
+        chapterListValue = null
+        chapterSize = 0
+        simulatedChapterSize = 0
+        isLocalBook = requestedBook.isLocal
+        durChapterIndexValue = requestedBook.durChapterIndex
+        durChapterPosValue = 0
+        lastBookProgress = null
+        webBookProgressValue = null
+        activeChapterUrl = null
+        msg = null
+        inBookshelfValue = false
+        clearTextChapter()
+        callback?.upContent()
+        ReadBookEvents.postMenuRefresh()
+        }
+    }
 
-    fun upWebBook(book: Book) {
+    /** 换内容的既有文件缓存动作 (IO 阶段执行, 不在 Main 提交里做)。 */
+    fun clearTextFileCacheForSwitch() = platform.clearTextFileCache()
+
+    /** 换书/退出: 同步取消本书本轮全部 Main/IO 任务; 返回的 Job join 后即真正结束。 */
+    fun retireBookTasks(): Job {
+        val retired = bookJob
+        bookJob = SupervisorJob()
+        mainScope = newBookScope("阅读书任务", mainDispatcher)
+        backgroundScope = newBookScope("阅读书任务IO", IoDispatcher)
+        retired.cancel()
+        return retired
+    }
+
+    /** 书封面/图片书的样式缺省填充 (纯状态, 无 DB 读取)。 */
+    private fun applyImageStyle(book: Book, source: BookSource?) {
         if (book.isLocal) {
-            bookSourceValue = null
             if (book.config.imageStyle.isNullOrBlank() && (book.isImage || book.isPdf)) {
                 book.config.imageStyle = Book.imgStyleFull
             }
-        } else {
-            runBlockingInScope(EmptyCoroutineContext) {
-                AppDbProviders.get().bookSourceDao.getBookSource(book.origin)
-            }?.let {
-                bookSourceValue = it
-                if (book.config.imageStyle.isNullOrBlank()) {
-                    var imageStyle = it.contentRule.imageStyle
-                    if (imageStyle.isNullOrBlank() && (book.isImage || book.isPdf)) {
-                        imageStyle = Book.imgStyleFull
-                    }
-                    book.config.imageStyle = imageStyle
-                }
-            } ?: let {
-                bookSourceValue = null
+            return
+        }
+        if (source == null) return
+        if (book.config.imageStyle.isNullOrBlank()) {
+            var imageStyle = source.contentRule.imageStyle
+            if (imageStyle.isNullOrBlank() && (book.isImage || book.isPdf)) {
+                imageStyle = Book.imgStyleFull
             }
+            book.config.imageStyle = imageStyle
         }
     }
 
@@ -295,6 +380,12 @@ open class ReadBookShared : CoroutineScope {
     fun saveCurrentBookProgress() {
         if (lastBookProgress != null) return //避免进度条连续跳转不能覆盖最初的进度记录
         lastBookProgress = bookValue?.let { BookProgress(it) }
+    }
+
+    /** 只丢前后章的排版对象, 保留当前章 (正文处理配置变化后旧邻章排版已失效)。 */
+    fun clearAdjacentTextChapters() {
+        prevChapter = null
+        nextChapter = null
     }
 
     fun clearTextChapter() {
@@ -342,6 +433,7 @@ open class ReadBookShared : CoroutineScope {
         callback?.upContent {
             success?.invoke()
         }
+        callback?.onPageChanged()
         syncReadAloudOnPageChanged()
     }
 
@@ -389,14 +481,12 @@ open class ReadBookShared : CoroutineScope {
     }
 
     fun setCharset(charset: String) {
-        bookValue?.let {
-            it.charset = charset
-            ReadBookEvents.postLoadChapterList(it)
-        }
+        bookValue?.let { ReadBookEvents.postLoadChapterList(it.copy(charset = charset)) }
     }
 
     fun saveRead() {
-        runOnBackground { saveReadNow() }
+        val snapshot = snapshotForSaveRead() ?: return
+        runOnBackground { saveReadNow(snapshot) }
     }
 
     /**
@@ -404,89 +494,90 @@ open class ReadBookShared : CoroutineScope {
      *
      * 供退出流程在结束进程前确保当前位置已写回库 (异步版会在进程结束前被截断)。
      */
-    suspend fun saveReadAwait() = withContext(IoDispatcher) { saveReadNow() }
+    suspend fun saveReadAwait() {
+        val snapshot = snapshotForSaveRead() ?: return
+        withContext(IoDispatcher) { saveReadNow(snapshot) }
+    }
+
+    /** 调用当下固定书/章序/末页编码/已接纳章; 后台落库只写该快照。 */
+    private fun snapshotForSaveRead(): ChapterProgressSnapshot? =
+        progressWriteGate.withLockBlocking {
+            val book = bookValue ?: return@withLockBlocking null
+            val chapterUrl = activeChapterUrl ?: return@withLockBlocking null
+            val index = durChapterIndexValue
+            val chapter = chapterListValue?.firstOrNull { it.url == chapterUrl }
+                ?: return@withLockBlocking null
+            if (chapter.index != index) return@withLockBlocking null
+            ChapterProgressSnapshot(
+                book = book,
+                durChapterPos = durChapterPosValue *
+                    (if (curChapter?.isLastIndex(durPageIndexValue) == true) -1 else 1),
+                chapter = chapter,
+                chapterUrl = chapterUrl,
+                stillCurrent = { activeChapterUrl == chapterUrl },
+                resolveCurrentChapter = {
+                    chapterListValue?.firstOrNull { it.url == chapterUrl }
+                },
+                gate = progressWriteGate,
+            )
+        }
 
     /** 阅读进度落库本体 (阻塞式 DB 写入, 由调用方选调度器)。 */
-    private fun saveReadNow() {
-        val book = bookValue ?: return
-        book.durChapterIndex = durChapterIndexValue
-        book.durChapterPos = durChapterPosValue *
-            (if (curChapter?.isLastIndex(durPageIndexValue) == true) -1 else 1)
-        // 每翻一页都会走这里: 章名先取内存目录, 内存没有才兜底查库
-        // (原来无条件 runBlockingInScope 查库 = 热路径上的阻塞 IO)
-        (chapterListValue?.getOrNull(durChapterIndexValue)
-            ?: runBlockingInScope(EmptyCoroutineContext) {
-                AppDbProviders.get().bookChapterDao.getChapter(
-                    book.bookUrl,
-                    durChapterIndexValue
-                )
-            })?.let {
-            book.durChapterTitle = it.getDisplayTitle(
-                ContentProcessorProviders.get().getTitleReplaceRules(book),
-                book.getUseReplaceRule()
-            )
-        }
-        saveReadProgress(book)
+    private fun saveReadNow(snapshot: ChapterProgressSnapshot) {
+        runBlockingInScope(EmptyCoroutineContext) { ChapterProgressStore.save(snapshot) }
     }
 
     /**
-     * 落库阅读进度（对应 app 端 `Book.saveRead()`）。
-     * 仅 PATCH 进度字段，避免整行 update 冲掉后台写入的最新元数据。
-     */
-    private fun saveReadProgress(book: Book) {
-        book.lastCheckCount = 0
-        book.durChapterTime = systemCurrentTimeMillis()
-        runBlockingInScope(EmptyCoroutineContext) {
-            AppDbProviders.get().bookDao.updateProgress(
-                book.bookUrl,
-                book.durChapterIndex,
-                book.durChapterPos,
-                book.durChapterTime,
-                book.durChapterTitle
-            )
-        }
-        ReadTimeRecorder.flushAll()
-    }
-
-    /**
-     * 后台目录更新 (书架刷新 / 导出等) 通知当前阅读实例: 换新书实体 + 收敛越界章号。
+     * 目录整体替换的接纳点。
      *
-     * 不再触发装载: 原先无宿主时清滑窗、有宿主时调本类 loadContent —— 而本类的
-     * contentLoadFinish 只做守卫不排版 (排版在 ReadBookViewModelShared), 那条路径实际只是
-     * 经 CacheBookShared 预热磁盘缓存, 对显示无影响; 真正的三章窗口由 VM 独立维护。
+     * 活动章仍在目录时按章址映射新序号; 活动章消失时清活动位置与旧正文, 之后旧序号
+     * 不再代表新章, 也不得继续按旧序号保存, 直到用户明确重选。
      */
-    fun onChapterListUpdated(newBook: Book) {
-        if (newBook.isSameNameAuthor(bookValue)) {
-            bookValue = newBook
-            chapterSize = newBook.totalChapterNum
-            simulatedChapterSize = newBook.simulatedTotalChapterNum()
-            if (simulatedChapterSize > 0 && durChapterIndexValue > simulatedChapterSize - 1) {
-                durChapterIndexValue = simulatedChapterSize - 1
+    fun updateChapterListLocked(list: List<BookChapter>) {
+        // 活动章在新目录里的真实序号 (按章址): 邻章是否还有效必须按它比较,
+        // 用旧序号会在整体替换时比错位置 (漏清), 在单增时又会把仍然有效的上一章清掉
+        val activeUrl = activeChapterUrl
+        val newActiveIndex = activeUrl?.let { url -> list.indexOfFirst { it.url == url } } ?: -1
+        if (newActiveIndex >= 0) {
+            // 逐槽比较: 只作废真正挪位的那一侧, 另一侧若仍是同一序号位置则保留已排版正文
+            val prev = prevChapter
+            val next = nextChapter
+            if (prev != null && prev.chapterIndex != newActiveIndex - 1) prevChapter = null
+            if (next != null && next.chapterIndex != newActiveIndex + 1) nextChapter = null
+        }
+        var activeRemoved = false
+        activeChapterUrl?.let { currentUrl ->
+            val mapped = list.indexOfFirst { it.url == currentUrl }
+            if (mapped >= 0) {
+                durChapterIndexValue = mapped
+                // 目录重排: 同一门禁内把章序与章名同步到书实体, 目录高亮/详情进度不落后于新目录
+                list.getOrNull(mapped)?.let { chapter ->
+                    bookValue?.let { book ->
+                        book.durChapterIndex = mapped
+                        book.durChapterTitle = chapter.getDisplayTitle(
+                            ContentProcessorProviders.get().getTitleReplaceRules(book),
+                            book.getUseReplaceRule(),
+                        )
+                    }
+                }
+            } else {
+                // 活动章址已在目录中消失: 清活动位置与旧正文, 不再让后续装载沿用旧序号
+                // 把新目录同序号的其他章投成当前章; 未入架书把进入位置落到首个可读章。
+                activeRemoved = true
+                activeChapterUrl = null
+                clearTextChapter()
+                bookValue?.takeIf { it.isNotShelf }?.let { book ->
+                    ChapterTocSync.resetToFirstPlayable(book, list)
+                }
             }
-            ReadBookEvents.postMenuRefresh()
-            if (callback == null) clearTextChapter()
         }
-    }
-
-    private fun releaseAndCancel() {
-        msg = null
-        backgroundScope.coroutineContext.cancelChildren()
-        coroutineContext.cancelChildren()
-        platform.clearImageCache()
-        if (!platform.isCacheBookServiceRun) {
-            CacheBookShared.close()
-        }
-    }
-
-    // region 跨平台消费方 (ReadBookViewModelShared / Compose) 使用的状态更新入口
-    /** 加载完章节列表后调用, 同步 chapterSize 并通知 callback */
-    fun updateChapterList(list: List<BookChapter>) {
         chapterListValue = list
         chapterSize = list.size
         // 模拟阅读进度时按日解锁章节数 (原版 ReadBook.initData:114-115)
         simulatedChapterSize = bookValue?.takeIf { it.readSimulating() }
             ?.simulatedTotalChapterNum() ?: list.size
         callback?.onChapterListChanged(list)
+        if (activeRemoved) upMsg("当前章节已移除")
     }
 
     /** 排版完成按滑窗位归位 (对照原版 contentLoadFinish 的 offset -1/0/+1 三分支) */
@@ -499,6 +590,39 @@ open class ReadBookShared : CoroutineScope {
             }
 
             1 -> nextChapter = textChapter
+        }
+    }
+
+    /**
+     * 排版完成按窗口位发布 (对照原版 contentUpdate 的 offset 归位)。
+     *
+     * 槽位判定与写入同处一个门禁段: 调用方读到的章序可能已被切章改掉, 门外算出的
+     * offset 会把旧章发布成新窗口的邻章 (翻页看到上一话的后一话)。index 不在
+     * "当前章±1" 时什么也不写。
+     *
+     * @param chapterUrl 非空时校验当前目录该序号仍是同一章址, 防止目录重排/删除后旧任务
+     *   按旧序号把别的章投进新槽; [isCurrent] 供调用方在同一门禁内复核装载任务仍有效。
+     */
+    fun publishWindowTextChapter(
+        index: Int,
+        textChapter: TextChapterShared,
+        chapterUrl: String? = null,
+        isCurrent: (() -> Boolean)? = null,
+    ): Boolean = progressWriteGate.withLockBlocking {
+        if (chapterUrl != null && chapterListValue?.getOrNull(index)?.url != chapterUrl) {
+            false
+        } else if (isCurrent != null && !isCurrent()) {
+            false
+        } else when (index - durChapterIndexValue) {
+            -1 -> { prevChapter = textChapter; true }
+            0 -> {
+                curChapter = textChapter
+                callback?.onBookContentChanged()
+                true
+            }
+
+            1 -> { nextChapter = textChapter; true }
+            else -> false
         }
     }
 
@@ -544,6 +668,9 @@ open class ReadBookShared : CoroutineScope {
     fun updateWebBookProgress(progress: BookProgress?) {
         webBookProgressValue = progress
     }
+
+    /** 一次取清待接收的 web 进度，避免先应用后清空抹掉新到达的进度。 */
+    fun takeWebBookProgress(): BookProgress? = _webBookProgress.getAndUpdate { null }
 
     /**
      * 加载指定章节内容 (当前/前后一章)。

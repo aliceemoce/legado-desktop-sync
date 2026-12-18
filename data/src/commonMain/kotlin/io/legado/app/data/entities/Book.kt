@@ -2,18 +2,18 @@ package io.legado.app.data.entities
 
 import androidx.room3.ColumnInfo
 import androidx.room3.ColumnTypeConverter
+import androidx.room3.ColumnTypeConverters
 import androidx.room3.Entity
 import androidx.room3.Ignore
 import androidx.room3.Index
 import androidx.room3.PrimaryKey
-import androidx.room3.TypeConverter
-import androidx.room3.TypeConverters
 import io.legado.app.api.controller.ReadBookStateProviders
 import io.legado.app.constant.BookType
 import io.legado.app.data.AppDbProviders
 import io.legado.app.help.book.BookHelpChapterLocator
 import io.legado.app.help.book.ContentProcessorProviders
 import io.legado.app.help.book.addType
+import io.legado.app.help.book.copyProgressFrom
 import io.legado.app.help.book.getFolderNameNoCache
 import io.legado.app.help.book.isEpub
 import io.legado.app.help.book.isImage
@@ -36,15 +36,12 @@ import kotlinx.serialization.json.Json
 
 // LocalDate 定义在同 package 的 LocalDate.kt (纯 Kotlin 公历日期, 不引 java.time)
 
-// @TypeConverters 双重注册:
+// @ColumnTypeConverters 双重注册:
 //   1. Book 实体上 (ENTITY 作用域): 处理 Book.readConfig 自身字段类型转换 (JVM target KSP 处理顺序需要)
 //   2. AppDatabase 上 (DATABASE 作用域): 处理 BookChapter.ForeignKey 跨实体解析时的 ReadConfig 类型链 (iOS/ohos KSP 需要)
 // 缺一不可: 只在 AppDatabase 上会导致 JVM KSP 处理 Book 实体时找不到 converter;
 //          只在 Book 上会导致 iOS/ohos KSP 处理 ForeignKey 跨实体时不应用 converter
-//
-// 3.0.1 KSP 处理器认 ColumnTypeConverters, 鸿蒙 CPF fork (alpha01 API) 的 KSP 处理器认
-// TypeConverters, 两者并存双注册 (非鸿蒙构建的旧名注解声明见 nonOhosCompatMain)。
-@TypeConverters(Book.Converters::class)
+@ColumnTypeConverters(Book.Converters::class)
 @Serializable
 @Entity(
     tableName = "books",
@@ -120,9 +117,8 @@ data class Book(
     // 刷新书架时更新书籍信息
     @ColumnInfo(defaultValue = "1")
     var canUpdate: Boolean = true,
-    // 手动排序
     @ColumnInfo(defaultValue = "0")
-    var order: Int = 0,
+    var pinned: Boolean = false,
     //书源排序
     @ColumnInfo(defaultValue = "0")
     override var originOrder: Int = 0,
@@ -159,10 +155,6 @@ data class Book(
     @Transient
     var downloadUrls: List<String>? = null
 
-    @Ignore
-    @Transient
-    private var folderName: String? = null
-
     @get:Ignore
     val lastChapterIndex get() = totalChapterNum - 1
 
@@ -195,14 +187,8 @@ data class Book(
         if (config.readSimulating) return config.startChapter ?: 0
         return this.durChapterIndex
     }
-    fun getFolderName(): String {
-        folderName?.let {
-            return it
-        }
-        //防止书名过长,只取9位
-        folderName = getFolderNameNoCache()
-        return folderName!!
-    }
+    /** 书名、书址、书源可变，磁盘归属按当前实体计算。 */
+    fun getFolderName(): String = getFolderNameNoCache()
 
     fun toSearchBook() = SearchBook(
         name = name,
@@ -244,8 +230,13 @@ data class Book(
     fun saveWithoutShelfChange() {
         if (isNotShelf) return
         runBlocking {
-            if (AppDbProviders.get().bookDao.has(bookUrl)) {
-                AppDbProviders.get().bookDao.update(this@Book)
+            val appDb = AppDbProviders.get()
+            appDb.runInTransactionSuspending {
+                appDb.bookDao.getBook(bookUrl)?.let { latest ->
+                    copyProgressFrom(latest)
+                    pinned = latest.pinned
+                    appDb.bookDao.update(this@Book)
+                }
             }
         }
     }
@@ -276,10 +267,7 @@ data class Book(
      */
     fun delete() {
         // ReadBook.book 单例经 provider 解耦, 删除当前阅读书时清空阅读状态
-        val readBookProvider = ReadBookStateProviders.getOrNull()
-        if (readBookProvider != null && readBookProvider.currentBookUrl == bookUrl) {
-            readBookProvider.clearCurrentBook()
-        }
+        ReadBookStateProviders.getOrNull()?.clearCurrentBook(this)
         runBlocking { AppDbProviders.get().bookDao.delete(this@Book) }
         addType(BookType.notShelf)
     }
@@ -303,7 +291,7 @@ data class Book(
         newBook.durChapterPos = durChapterPos
         newBook.durChapterTime = durChapterTime
         newBook.group = group
-        newBook.order = order
+        newBook.pinned = pinned
         newBook.customCoverUrl = customCoverUrl
         newBook.customIntro = customIntro
         newBook.customTag = customTag
@@ -336,7 +324,8 @@ data class Book(
         @Serializable(with = LocalDateAsGsonSerializer::class)
         var startDate: LocalDate? = null,
         var startChapter: Int? = null,     // 用户设置的起始章节
-        var dailyChapters: Int = 3    // 用户设置的每日更新章节数
+        var dailyChapters: Int = 3,   // 用户设置的每日更新章节数
+        var mangaHorizontal: Boolean = true // 漫画左右翻页, 默认开启
     )
 
     /**
@@ -365,14 +354,12 @@ data class Book(
     class Converters {
 
         @ColumnTypeConverter
-        @TypeConverter
         fun readConfigToString(config: ReadConfig?): String? {
             if (config == null || config == ReadConfig()) return null
             return readConfigJson.encodeToString(config)
         }
 
         @ColumnTypeConverter
-        @TypeConverter
         fun stringToReadConfig(json: String?): ReadConfig? {
             json ?: return null
             return kotlin.runCatching {

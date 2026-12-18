@@ -11,12 +11,15 @@ import android.graphics.Canvas
 import android.graphics.drawable.Drawable
 import android.os.Build
 import androidx.core.content.pm.PackageInfoCompat
+import androidx.core.content.res.ResourcesCompat
+import androidx.core.graphics.createBitmap
 import eu.kanade.tachiyomi.animesource.AnimeSource
 import eu.kanade.tachiyomi.animesource.AnimeSourceFactory
 import eu.kanade.tachiyomi.source.CatalogueSource
 import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.source.SourceFactory
 import io.legado.app.constant.AppLog
+import io.legado.app.help.compat.CompatPacks
 import io.legado.app.help.coroutine.IoDispatcher
 import io.legado.app.help.extension.EXTENSION_ICON_MAX_PIXEL_SIZE
 import io.legado.app.help.extension.ExtensionApkInfo
@@ -28,6 +31,7 @@ import io.legado.app.help.extension.model.MangaExtension
 import io.legado.app.help.extension.requireValidExtensionPackageName
 import io.legado.app.help.extension.trust.TrustHelper
 import io.legado.app.utils.FileUtilsBase
+import io.legado.app.utils.ignoreError
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
@@ -223,7 +227,7 @@ internal object ExtensionLoader {
         runCatching { readIconPngBytes(context, pkgName) }
             .getOrElse { e ->
                 // 落日志自身也要写文件, 再套一层: 日志失败同样不能让异常漏出本方法
-                runCatching { AppLog.put("扩展图标读取失败: $pkgName", e) }
+                ignoreError { AppLog.put("扩展图标读取失败: $pkgName", e) }
                 null
             }
 
@@ -236,7 +240,7 @@ internal object ExtensionLoader {
         val resources = context.packageManager.getResourcesForApplication(appInfo)
         // 位图图标先只看声明尺寸: 超上限直接跳过, 不让系统按声明尺寸解码出巨量位图
         if (declaredIconTooLarge(resources, resId)) return null
-        val drawable = resources.getDrawable(resId, null) ?: return null
+        val drawable = ResourcesCompat.getDrawable(resources, resId, null) ?: return null
         return drawable.toPngBytes()
     }
 
@@ -248,7 +252,7 @@ internal object ExtensionLoader {
      */
     private fun declaredIconTooLarge(resources: Resources, resId: Int): Boolean {
         val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        runCatching { BitmapFactory.decodeResource(resources, resId, options) }
+        ignoreError { BitmapFactory.decodeResource(resources, resId, options) }
         return options.outWidth > EXTENSION_ICON_MAX_PIXEL_SIZE ||
             options.outHeight > EXTENSION_ICON_MAX_PIXEL_SIZE
     }
@@ -261,7 +265,7 @@ internal object ExtensionLoader {
         val tooLarge = width > EXTENSION_ICON_MAX_PIXEL_SIZE || height > EXTENSION_ICON_MAX_PIXEL_SIZE
         val targetWidth = if (tooLarge) ICON_FALLBACK_SIZE else width
         val targetHeight = if (tooLarge) ICON_FALLBACK_SIZE else height
-        val bitmap = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
+        val bitmap = createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
         setBounds(0, 0, targetWidth, targetHeight)
         draw(canvas)
@@ -416,7 +420,7 @@ internal object ExtensionLoader {
         }
 
         val classLoader = try {
-            DelegateLastClassLoaderCompat(appInfo.sourceDir, null, context.classLoader)
+            DelegateLastClassLoaderCompat(appInfo.sourceDir, null, CompatPacks.extensionClassLoader)
         } catch (e: Exception) {
             AppLog.put("扩展类加载器创建失败: $extName ($pkgName)", e)
             return notLoaded(

@@ -1,6 +1,7 @@
 package io.legado.desktop.ui
 
 import io.legado.app.constant.AppLog
+import io.legado.app.utils.ignoreError
 import io.legado.app.constant.AppPattern
 import io.legado.app.constant.BookType
 import io.legado.app.constant.PreferKey
@@ -13,6 +14,7 @@ import io.legado.app.exception.InvalidBooksDirException
 import io.legado.app.exception.NoStackTraceException
 import io.legado.app.help.DirectLinkUploadRule
 import io.legado.app.help.RssToolbarActions
+import io.legado.app.help.getUserAgent
 import io.legado.app.help.book.bookLogDirOrNull
 import io.legado.app.help.book.bookshelfJson
 import io.legado.app.help.book.effectiveBookSaveDir
@@ -47,14 +49,12 @@ import io.legado.app.ui.root.AppRoute
 import io.legado.app.ui.root.BookRef
 import io.legado.app.ui.root.DefaultDialogTransitionSpec
 import io.legado.app.ui.root.DialogTransitionSpec
-import io.legado.app.ui.root.ImportConfirmAction
 import io.legado.app.ui.root.ImportStageHost
 import io.legado.app.ui.root.confirmUnknownFile
 import io.legado.app.ui.root.PickedFile
 import io.legado.app.ui.root.SharedPlatformCapabilities
 import io.legado.app.ui.root.PlatformCapabilityProviders
 import io.legado.app.ui.root.PlatformServiceProviders
-import io.legado.app.ui.root.RouteResultPayload
 import io.legado.app.ui.root.RouteTransitionSpec
 import io.legado.app.ui.root.ensureBookSaveDirSelected
 import io.legado.app.ui.root.reselectBookSaveDir
@@ -75,6 +75,7 @@ import io.legado.desktop.help.applyDesktopLanguagePref
 import io.legado.desktop.help.restartDesktopAppForLanguage
 import io.legado.desktop.help.book.DesktopBookExport
 import io.legado.desktop.help.source.DesktopCheckSource
+import io.legado.desktop.help.tts.DesktopReadAloudHost
 import io.legado.desktop.help.webview.DesktopWebViewEngines
 import io.legado.desktop.help.webview.WebViewWindowHandle
 import io.legado.desktop.help.webview.WebViewWindowRequest
@@ -92,7 +93,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -185,6 +185,18 @@ object DesktopPlatformCapabilities : SharedPlatformCapabilities {
     // 已组合的字符串, 所以与安卓一样靠重启生效 (对照原版 appCtx.restart())
     override val languageSwitchSupported: Boolean get() = true
 
+    // 桌面歌词是同级独立窗口, 无系统权限门槛
+    override val audioLyricOverlaySupported: Boolean get() = true
+
+    override fun hasAudioLyricOverlayPermission(): Boolean = true
+
+    override fun requestAudioLyricOverlayPermission(
+        onResult: (Boolean) -> Unit,
+    ): () -> Unit {
+        onResult(true)
+        return {}
+    }
+
     /** 关闭主窗口可缩小到系统托盘 (仅托盘图标能上屏的桌面环境)。 */
     override val closeToTraySupported: Boolean get() = DesktopMediaTray.traySupported()
 
@@ -241,7 +253,7 @@ object DesktopPlatformCapabilities : SharedPlatformCapabilities {
         val engine = DesktopWebViewEngines.get(forceRefresh = true)
         if (engine == null) {
             browseUrl(url)
-            runCatching {
+            ignoreError {
                 Toasters.get().toastLong("内置浏览器不可用, 已用系统浏览器打开登录页")
             }
             // 系统浏览器无关窗回调, 直接放行等在 showLoginDialog() 上的 JS 线程
@@ -268,7 +280,7 @@ object DesktopPlatformCapabilities : SharedPlatformCapabilities {
         )
         if (handle == null) {
             browseUrl(url)
-            runCatching {
+            ignoreError {
                 Toasters.get().toastLong("内置浏览器窗口打开失败, 已用系统浏览器打开登录页")
             }
             SourceVerificationHelpShared.notifyLoginFinished(sourceKey)
@@ -279,9 +291,10 @@ object DesktopPlatformCapabilities : SharedPlatformCapabilities {
     /**
      * RSS 阅读直开窗 (2026-08-07 用户拍板: RSS 阅读页去外壳, 功能移入浏览器窗口工具栏)。
      *
-     * 独立浏览器窗口带 RSS 按钮组 (收藏/朗读/分享/登录), 动作经 [RssToolbarActions]
-     * 回调回 shared; 窗口关闭 → RSS 路由出栈, 路由出栈 → 窗口关闭 (经 onDetach, 幂等);
-     * 引擎不可用/开窗失败降级系统浏览器并提示。返回 true (桌面端不再渲染页面外壳)。
+     * 独立浏览器窗口带 RSS 按钮组 (刷新/收藏/朗读/分享/登录), 动作经 [RssToolbarActions]
+     * 回调回 shared; 窗口句柄直接挂在传入的 [actions] 实例上 (每路由一个实例即窗口所有者,
+     * 关闭/更新只解绑自己的窗口); 窗口关闭 → RSS 路由出栈, 路由出栈 → 窗口关闭 (经 onDetach,
+     * 幂等); 引擎不可用/开窗失败降级系统浏览器并提示。返回 true (桌面端不再渲染页面外壳)。
      */
     override fun openRssReader(
         book: Book,
@@ -296,7 +309,7 @@ object DesktopPlatformCapabilities : SharedPlatformCapabilities {
         val engine = DesktopWebViewEngines.get(forceRefresh = true)
         if (engine == null) {
             browseUrl(target)
-            runCatching {
+            ignoreError {
                 Toasters.get().toastLong("内置浏览器不可用, 已用系统浏览器打开: ${book.name}")
             }
             return true
@@ -304,50 +317,102 @@ object DesktopPlatformCapabilities : SharedPlatformCapabilities {
         // 路由/窗口双向联动: 窗口关闭 → 路由出栈; 路由先出栈 (onDetach) → 关窗 (幂等)
         val detached = AtomicBoolean(false)
         var handle: WebViewWindowHandle? = null
+        // 当前窗口真实 reload (网页模式刷新分流); 绑定空表示窗口已真正关闭, 调用方不动作
+        val windowReload: () -> Unit = {
+            handle?.reload()
+        }
         actions.onDetach = {
             detached.set(true)
             handle?.close()
+            actions.windowHandle = null
+            if (actions.onWebViewReload === windowReload) actions.onWebViewReload = null
         }
-        handle = engine.openWindow(
-            WebViewWindowRequest(
-                url = url,
-                html = html,
-                title = book.name,
-                cookieTag = book.origin,
-                // RSS 窗口书源菜单: 默认 book 类型 (book/rss 同走 bookSourceDao,
-                // 禁用/删除行为与源类型无关); 确认弹窗显示书源名
-                sourceType = SourceType.book,
-                sourceName = book.originName,
-                rssActions = actions,
-                // 源注入脚本: 对照原版每次网页加载完成后执行 (正文分支与直接加载网址分支
-                // 都经这里执行), 窗口引擎在每次导航完成时回调本处, 经窗口句柄执行脚本
-                onNavigated = {
-                    val script = js
-                    if (!script.isNullOrBlank()) {
-                        scope.launch { handle?.evaluateJavascript(script) }
+        val jsHolder = arrayOfNulls<String?>(1)
+        jsHolder[0] = js
+        // 初始窗口请求完整快照: 内容/标题/书源/cookie 标签/源注入回调齐全
+        val windowRequest = WebViewWindowRequest(
+            url = url,
+            html = html,
+            // 完整源 header 随文档请求透传 (url 模式), UA 由 headerMap 里的 User-Agent
+            // 或回落 HTTP UA 设为引擎 UA (与 fetch/start 同口径)
+            headerMap = headerMap,
+            userAgent = headerMap.getUserAgent(),
+            title = book.name,
+            cookieTag = book.origin,
+            // RSS 窗口书源菜单: 默认 book 类型 (book/rss 同走 bookSourceDao,
+            // 禁用/删除行为与源类型无关); 确认弹窗显示书源名
+            sourceType = SourceType.book,
+            sourceName = book.originName,
+            rssActions = actions,
+            // 源注入脚本: 对照原版每次网页加载完成后执行 (正文分支与直接加载网址分支
+            // 都经这里执行), 窗口引擎在每次导航完成时回调本处, 经窗口句柄执行脚本
+            onNavigated = {
+                val script = jsHolder[0]
+                if (!script.isNullOrBlank()) {
+                    scope.launch { handle?.evaluateJavascript(script) }
+                }
+            },
+            onClosed = {
+                // 窗口被关闭 → RSS 路由出栈; 但路由先出栈 (onDetach → close) 触发
+                // 的 close 回调不能再 pop, 否则会误弹 RSS 之下的路由 (reviewer 2026-08-07)
+                actions.windowHandle = null
+                if (actions.onWebViewReload === windowReload) actions.onWebViewReload = null
+                if (!detached.get()) {
+                    scope.launch(Dispatchers.Main) {
+                        AppNavigatorProviders.get().pop()
                     }
-                },
-                onClosed = {
-                    // 窗口被关闭 → RSS 路由出栈; 但路由先出栈 (onDetach → close) 触发
-                    // 的 close 回调不能再 pop, 否则会误弹 RSS 之下的路由 (reviewer 2026-08-07)
-                    if (!detached.get()) {
-                        scope.launch(Dispatchers.Main) {
-                            AppNavigatorProviders.get().pop()
-                        }
-                    }
-                },
-            )
+                }
+            },
         )
+        handle = engine.openWindow(windowRequest)
         if (handle == null) {
             browseUrl(target)
-            runCatching {
+            ignoreError {
                 Toasters.get().toastLong("内置浏览器窗口打开失败, 已用系统浏览器打开: ${book.name}")
             }
         } else if (detached.get()) {
             // 路由已先出栈: 立即关闭刚打开的窗口
             handle.close()
+        } else {
+            actions.windowHandle = RssWindowAttachment(handle, jsHolder, windowRequest)
+            // 本窗口挂接网页模式刷新 (当前窗口真实 reload); 解绑只解除自己的该回调
+            actions.onWebViewReload = windowReload
         }
         return true
+    }
+
+    /** 挂在 [RssToolbarActions.windowHandle] 上的桌面附件: 窗口句柄 + 最新源注入脚本 + 当前窗口请求。 */
+    private class RssWindowAttachment(
+        val handle: WebViewWindowHandle,
+        /** 最新一次加载的源注入脚本 (窗口每次导航完成后执行, 对照原版 onPageFinished)。 */
+        val jsHolder: Array<String?>,
+        /** 当前窗口请求: 同窗每次加载覆盖随当前订阅变化的字段, 回调与窗口归属保持不变。 */
+        var request: WebViewWindowRequest,
+    )
+
+    /** 每次明确加载结果推给 [actions] 实例挂的窗口 (不新开窗口; 已关闭则无事发生)。 */
+    override fun updateRssReader(
+        book: Book,
+        actions: RssToolbarActions,
+        url: String,
+        html: String?,
+        headerMap: Map<String, String>,
+        js: String?,
+    ) {
+        val attachment = actions.windowHandle as? RssWindowAttachment ?: return
+        val next = attachment.request.copy(
+            url = url,
+            html = html,
+            headerMap = headerMap,
+            userAgent = headerMap.getUserAgent(),
+            title = book.name,
+            cookieTag = book.origin,
+            sourceType = SourceType.book,
+            sourceName = book.originName,
+        )
+        attachment.request = next
+        attachment.jsHolder[0] = js
+        attachment.handle.loadContent(next)
     }
 
     override fun shareText(text: String) {
@@ -356,7 +421,7 @@ object DesktopPlatformCapabilities : SharedPlatformCapabilities {
 
     override fun copyToClipboard(text: String) {
         shareText(text)
-        runCatching { Toasters.get().toast(syncGetString("copy_complete")) }
+        ignoreError { Toasters.get().toast(syncGetString("copy_complete")) }
     }
 
     override fun getClipboardText(): String? = runCatching {
@@ -371,12 +436,17 @@ object DesktopPlatformCapabilities : SharedPlatformCapabilities {
         onError: (String) -> Unit,
     ) {
         scope.launch {
-            runCatching {
+            val result = try {
                 io.legado.desktop.help.DesktopDirectLinkUpload.upLoad(
                     "test.json", "{}", "application/json", rule,
                 )
-            }.onSuccess { onSuccess(it) }
-                .onFailure { onError(it.localizedMessage ?: it.toString()) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                onError(e.localizedMessage ?: e.toString())
+                return@launch
+            }
+            onSuccess(result)
         }
     }
 
@@ -387,17 +457,19 @@ object DesktopPlatformCapabilities : SharedPlatformCapabilities {
         onResult: (String?) -> Unit
     ) {
         scope.launch {
-            runCatching {
+            val url = try {
                 io.legado.desktop.help.DesktopDirectLinkUpload.upLoad(
                     fileName, file, contentType
                 )
-            }.onSuccess { url ->
-                withContext(Dispatchers.Main) { onResult(url) }
-            }.onFailure { error ->
-                AppLog.put("上传文件失败\n${error.message}", error)
-                Toasters.get().toast("上传文件失败\n${error.message}")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                AppLog.put("上传文件失败\n${e.message}", e)
+                Toasters.get().toast("上传文件失败\n${e.message}")
                 withContext(Dispatchers.Main) { onResult(null) }
+                return@launch
             }
+            withContext(Dispatchers.Main) { onResult(url) }
         }
     }
 
@@ -431,23 +503,6 @@ object DesktopPlatformCapabilities : SharedPlatformCapabilities {
 
     override fun hasScreenOrientation(): Boolean = false
 
-    // 换封面源: 对照 app 端同名方法, 走 "change_cover" overlay (payload="name\nauthor"),
-    // 结果经 overlayResults 的 RouteResultPayload.ChangeCover 回传
-    override fun showChangeCoverDialog(book: Book, onCoverSelected: (String) -> Unit) {
-        val navigator = AppNavigatorProviders.get()
-        scope.launch {
-            // 弹层是界面动作, 回主线程; 能力作用域是 IO, 弹层栈是"先读后写"。
-            withContext(mainDispatcher) {
-                navigator.showOverlay(
-                    AppOverlay.Dialog("change_cover", payload = "${book.name}\n${book.author}")
-                )
-            }
-            val result = navigator.overlayResults.first { it.key == "change_cover" }
-            val payload = result.payload as? RouteResultPayload.ChangeCover ?: return@launch
-            withContext(Dispatchers.Main) { onCoverSelected(payload.coverUrl) }
-        }
-    }
-
     // ===== 关于页 =====
     // 检查更新四端统一走 shared: AboutRoute → AboutScreenModel.checkUpdate →
     // AppUpdateManager (环境由 registerDesktopAppUpdate 注册, 见 DesktopAppUpdate.kt),
@@ -460,16 +515,20 @@ object DesktopPlatformCapabilities : SharedPlatformCapabilities {
     // 落书籍保存位置下的 log 目录 (与崩溃日志同处, 书籍直接放根); 未设置保存位置则提示中止
     override fun saveLog() {
         scope.launch {
-            runCatching { saveLogInternal() }
-                .onSuccess { Toasters.get().toast("已保存至 $it") }
-                .onFailure { error ->
-                    if (error is InvalidBooksDirException) {
-                        Toasters.get().toast(error.message ?: "未设置书籍保存位置")
-                    } else {
-                        AppLog.put("保存日志出错\n${error.localizedMessage}", error)
-                        Toasters.get().toast("保存日志出错\n${error.message}")
-                    }
+            val saved = try {
+                saveLogInternal()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                if (e is InvalidBooksDirException) {
+                    Toasters.get().toast(e.message ?: "未设置书籍保存位置")
+                } else {
+                    AppLog.put("保存日志出错\n${e.localizedMessage}", e)
+                    Toasters.get().toast("保存日志出错\n${e.message}")
                 }
+                return@launch
+            }
+            Toasters.get().toast("已保存至 $saved")
         }
     }
 
@@ -477,12 +536,16 @@ object DesktopPlatformCapabilities : SharedPlatformCapabilities {
     override fun createHeapDump() {
         scope.launch {
             Toasters.get().toast("开始创建堆转储")
-            runCatching { createHeapDumpInternal() }
-                .onSuccess { Toasters.get().toast("堆转储已保存至 ${it.absolutePath}") }
-                .onFailure {
-                    AppLog.put("保存堆转储失败\n${it.localizedMessage}", it)
-                    Toasters.get().toast("保存堆转储失败\n${it.message}")
-                }
+            val file = try {
+                createHeapDumpInternal()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                AppLog.put("保存堆转储失败\n${e.localizedMessage}", e)
+                Toasters.get().toast("保存堆转储失败\n${e.message}")
+                return@launch
+            }
+            Toasters.get().toast("堆转储已保存至 ${file.absolutePath}")
         }
     }
 
@@ -630,51 +693,6 @@ object DesktopPlatformCapabilities : SharedPlatformCapabilities {
     /** 不支持的格式: 下载后交系统程序打开 (桌面等价通道 openFileWithSystem)。 */
     override suspend fun openLocalFileWithSystem(path: String) {
         withContext(Dispatchers.Main) { openFileWithSystem(path) }
-    }
-
-    // 对照 RemoteBookActivity.startRead 的 archive 分支: 在书籍保存目录里找已下载的压缩包,
-    // 找到就交文件关联分发链 (与 NativeImportBook.openReader 同口径: 桌面无压缩包内选章 UI,
-    // 走 FileAssociationDispatch 的直接导入链), 没找到就弹确认框由调用方重新下载后重试
-    override fun startReadRemoteArchive(
-        fileName: String,
-        scope: CoroutineScope,
-        stages: ImportStageHost,
-        onNeedDownload: () -> Unit,
-    ) {
-        scope.launch(Dispatchers.IO) {
-            // 与 DesktopFileBookAccessor 的有效书籍保存目录同源 (用户在"书籍保存位置"选定)
-            val dir = effectiveBookSaveDir()
-            val path = dir?.let { File(it, fileName) }
-            if (path != null && path.isFile) {
-                // 压缩包存在时在请求作用域内直接分发 (与冷启动/拖放共用分发链),
-                // 不再投窗口队列: 页面真退即停
-                try {
-                    FileAssociationDispatch.dispatch(
-                        path.absolutePath,
-                        onUnknownFile = { name ->
-                        // 未知文件确认走本页阶段 (阶段归请求, 不在能力面弹宿主框)
-                        stages.confirmUnknownFile(
-                            title = syncGetString("draw"),
-                            message = "无法识别的文件: $name\n是否按书籍文件尝试导入？",
-                            okText = syncGetString("ok"),
-                        )
-                    },
-                    )
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Throwable) {
-                    AppLog.put("阅读压缩包失败: ${path.absolutePath}\n${e.message}", e, true)
-                }
-                return@launch
-            }
-            // 缺包确认: 阶段归本页请求 (挂起等真回执, 不用命令式窗口回调)
-            val action = stages.confirm(
-                title = syncGetString("draw"),
-                message = syncGetString("archive_not_found"),
-                okText = syncGetString("ok"),
-            )
-            if (action == ImportConfirmAction.Ok) onNeedDownload()
-        }
     }
 
     // ===== 书架管理: 导出 =====
@@ -957,23 +975,26 @@ object DesktopPlatformCapabilities : SharedPlatformCapabilities {
             val json = selectedSourcesJson(selection, allCount, sortAscending, sort) ?: return@launch
             val dir = File(DataStorageProviders.get().userExportDir).apply { mkdirs() }
             val file = File(dir, "shareBookSource.json")
-            runCatching {
+            val written = try {
                 // 整份落盘: 覆盖写被中断会在用户目录留下半截 JSON, 分享出去的是一份打不开的文件
                 check(writeTextAtomically(file.path, json)) { "写入失败: ${file.path}" }
+                true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                withContext(mainDispatcher) {
+                    Toasters.get().toast("导出失败\n${e.message}")
+                }
+                false
             }
-                .onSuccess {
-                    // 分享与提示是界面动作, 回主线程; 能力作用域是 IO。
-                    withContext(mainDispatcher) {
-                        PlatformServiceProviders.get().sharing
-                            .shareFile(file.absolutePath, "application/json")
-                        Toasters.get().toast("已导出到 ${file.absolutePath}")
-                    }
+            if (written) {
+                // 分享与提示是界面动作, 回主线程; 能力作用域是 IO。
+                withContext(mainDispatcher) {
+                    PlatformServiceProviders.get().sharing
+                        .shareFile(file.absolutePath, "application/json")
+                    Toasters.get().toast("已导出到 ${file.absolutePath}")
                 }
-                .onFailure { error ->
-                    withContext(mainDispatcher) {
-                        Toasters.get().toast("导出失败\n${error.message}")
-                    }
-                }
+            }
         }
     }
 
@@ -1002,8 +1023,8 @@ object DesktopPlatformCapabilities : SharedPlatformCapabilities {
      * 退不掉比丢失半本导出更严重 (进程已不再响应任何退出操作)。
      */
     internal suspend fun stopBackgroundTasksAwait() {
-        runCatching { ServiceLaunchers.get().stopCacheBookService() }
-        runCatching { cancelCheckSource() }
+        ignoreError { ServiceLaunchers.get().stopCacheBookService() }
+        ignoreError { cancelCheckSource() }
         val exportJob = exportBooksJob ?: return
         exportJob.cancel()
         withTimeoutOrNull(EXIT_EXPORT_GRACE_MS) { exportJob.join() }
@@ -1225,9 +1246,20 @@ object DesktopPlatformCapabilities : SharedPlatformCapabilities {
             unsupported("系统 TTS 设置")
             return
         }
-        runCatching { ProcessBuilder(command).start() }.onFailure {
-            AppLog.put("打开系统 TTS 设置失败: ${it.message}", it)
+        try {
+            ProcessBuilder(command).start()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            AppLog.put("打开系统 TTS 设置失败: ${e.message}", e)
             unsupported("系统 TTS 设置")
+        }
+    }
+
+    override fun onTtsEngineChanged() {
+        if (DesktopReadAloudHost.isRun) {
+            // 正在播放则重载；暂停时记录重建位置，继续朗读才启用新配置。
+            DesktopReadAloudHost.play(play = !DesktopReadAloudHost.isPause)
         }
     }
 

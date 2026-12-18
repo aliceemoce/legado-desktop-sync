@@ -57,7 +57,7 @@
     <BookCatalogDialog
       v-model:visible="popCataVisible"
       :catalog="catalog"
-      :currentChapterIndex="chapterIndex"
+      :currentChapterIndex="activeChapterIndex"
       :isNight="isNight"
       @select="onSelectCatalogChapter"
     />
@@ -75,7 +75,7 @@
         <!-- 漫画模式: 垂直瀑布流居中平铺 -->
         <comic-reader
           v-if="effectiveMode === 'comic'"
-          :chapterIndex="chapterIndex"
+          :chapterIndex="activeChapterIndex"
           :title="currentChapterTitle"
           :contents="currentChapterRawContent"
           :bookUrl="store.readingBook.bookUrl"
@@ -91,7 +91,7 @@
         <!-- 音频模式: 极简有声播放器 -->
         <audio-reader
           v-else-if="effectiveMode === 'audio'"
-          :chapterIndex="chapterIndex"
+          :chapterIndex="activeChapterIndex"
           :title="currentChapterTitle"
           :contents="currentChapterRawContent"
           :bookName="store.readingBook.name"
@@ -110,7 +110,7 @@
         <!-- 视频模式: 简单原生视频播放器 -->
         <video-reader
           v-else-if="effectiveMode === 'video'"
-          :chapterIndex="chapterIndex"
+          :chapterIndex="activeChapterIndex"
           :title="currentChapterTitle"
           :contents="currentChapterRawContent"
           :bookName="store.readingBook.name"
@@ -165,6 +165,11 @@ import AudioReader from '@/components/AudioReader.vue'
 import VideoReader from '@/components/VideoReader.vue'
 import ChapterContent from '@/components/ChapterContent.vue'
 import BookCatalogDialog from '@/components/BookCatalogDialog.vue'
+import type { RawSource, Source } from '@/source'
+
+type LegadoWindow = Window & {
+  __LEGADO_SOURCE__?: Partial<Pick<Source, 'bookSourceUrl' | 'bookSourceName' | 'bookSourceGroup'>>
+}
 
 const content = ref()
 const { isLoading, loadingWrapper } = useLoading(content, '正在获取信息')
@@ -174,7 +179,6 @@ const {
   catalog,
   miniInterface,
   showContent,
-  bookProgress,
   theme,
   isNight,
 } = storeToRefs(store)
@@ -184,16 +188,23 @@ const readSettingsVisible = ref(false)
 
 const onSelectCatalogChapter = (index: number) => {
   popCataVisible.value = false
-  chapterIndex.value = index
-  getContent(index)
-  store.saveBookProgress()
+  void getContent(index)
+  void queueProgress()
 }
 
 const bookType = ref<number>(0)
 const bookSourceType = ref<number | undefined>(undefined)
-const currentBookSource = ref<any>(null)
+const currentBookSource = ref<Source | RawSource | null>(null)
 const hasImageDecode = computed(() => {
-  const decode = currentBookSource.value?.contentRule?.imageDecode
+  const source = currentBookSource.value
+  const contentRule = source && 'contentRule' in source ? source.contentRule : undefined
+  const decode =
+    contentRule !== null &&
+    typeof contentRule === 'object' &&
+    'imageDecode' in contentRule &&
+    typeof contentRule.imageDecode === 'string'
+      ? contentRule.imageDecode
+      : undefined
   return Boolean(decode && typeof decode === 'string' && decode.trim().length > 0)
 })
 
@@ -205,6 +216,11 @@ const chapterIndex = computed({
   get: () => store.readingBook.chapterIndex,
   set: value => (store.readingBook.chapterIndex = value),
 })
+const activeChapterIndex = computed(() => {
+  const chapterUrl = store.readingBook.chapterUrl
+  if (!chapterUrl) return chapterIndex.value
+  return catalog.value.findIndex(chapter => chapter.url === chapterUrl)
+})
 const isSeachBook = computed({
   get: () => store.readingBook.isSeachBook,
   set: value => (store.readingBook.isSeachBook = value),
@@ -213,20 +229,27 @@ const isSeachBook = computed({
 watch(
   () => store.readingBook,
   book => {
+    if (!book.bookUrl) return
     localStorage.setItem('readingRecent', JSON.stringify(book))
     sessionStorage.setItem('chapterIndex', book.chapterIndex.toString())
     sessionStorage.setItem('chapterPos', book.chapterPos.toString())
+    sessionStorage.setItem('chapterUrl', book.chapterUrl || '')
   },
   { deep: 1 },
 )
 
-const chapterData = ref<{ index: number; content: string[]; title: string; rawContent?: string }[]>([])
+const chapterData = ref<{ index: number; url: string; content: string[]; title: string; rawContent?: string }[]>([])
 
+const activeCatalogChapter = computed(() =>
+  activeChapterIndex.value >= 0 ? catalog.value[activeChapterIndex.value] : undefined,
+)
 const currentChapterItem = computed(() => {
+  const chapterUrl = store.readingBook.chapterUrl
+  if (chapterUrl) return chapterData.value.find(c => c.url === chapterUrl)
   return chapterData.value.find(c => c.index === chapterIndex.value) || chapterData.value[0]
 })
 const currentChapterTitle = computed(() => {
-  return currentChapterItem.value?.title || catalog.value[chapterIndex.value]?.title || ''
+  return currentChapterItem.value?.title || activeCatalogChapter.value?.title || ''
 })
 const currentChapterRawContent = computed(() => {
   return currentChapterItem.value?.rawContent || currentChapterItem.value?.content || []
@@ -265,10 +288,12 @@ watchEffect(() => {
   }
 })
 const loadMore = () => {
+  if (!chapterData.value.length) return
   const index = chapterData.value.slice(-1)[0].index
-  if (catalog.value.length - 1 > index) {
-    getContent(index + 1, false)
-    store.saveBookProgress()
+  const nextIndex = index + 1
+  if (catalog.value.length - 1 > index && catalog.value[nextIndex]?.url) {
+    void getContent(nextIndex, false)
+    void queueProgress()
   }
 }
 const onReachBottom = (entries: IntersectionObserverEntry[]) => {
@@ -452,71 +477,77 @@ const goBack = () => {
 
 let contentGeneration = 0
 
+const resolveCurrentPosition = () => {
+  const chapterUrl = store.readingBook.chapterUrl
+  if (chapterUrl) return catalog.value.findIndex(chapter => chapter.url === chapterUrl)
+  return catalog.value[chapterIndex.value]?.url ? chapterIndex.value : -1
+}
+
 const noPoint = ref(true)
 const getContent = (index: number, reloadChapter = true, chapterPos = 0, refresh = false) => {
-  if (catalog.value.length === 0) {
-    console.warn('[BookChapter] 目录尚未就绪，暂不获取正文')
-    return
+  const chapterItem = catalog.value[index]
+  if (!chapterItem?.url) {
+    toast.error('章节已变更，请重新加载目录')
+    return Promise.resolve()
   }
   const currentGeneration = ++contentGeneration
   if (reloadChapter) {
     store.setShowContent(false)
     jump(top.value, { duration: 0 })
-    saveReadingBookProgressToBrowser(index, chapterPos)
+    saveReadingBookProgressToBrowser(index, chapterPos, chapterItem.url)
     chapterData.value = []
   }
   const bookUrl = store.readingBook.bookUrl
-  // 后端 (GSON) 省略零值字段: 首章 index:0 不出现在 JSON → 用目录行号兜底
-  const chapterItem = catalog.value[index]
-  const title = chapterItem?.title || ''
-  const targetChapterIndex = chapterItem?.index ?? index
+  const bookOrigin = store.readingBook.origin
+  const title = chapterItem.title
+  const targetChapterIndex = chapterItem.index
+  const chapterUrl = chapterItem.url
+  const isCurrentRequest = () =>
+    currentGeneration === contentGeneration &&
+    isComponentMounted &&
+    bookUrl === store.readingBook.bookUrl &&
+    (bookOrigin || '') === (store.readingBook.origin || '') &&
+    (!reloadChapter || (index === chapterIndex.value && chapterUrl === store.readingBook.chapterUrl))
 
-  loadingWrapper(
-    API.getBookContent(bookUrl, store.readingBook.origin, targetChapterIndex, refresh).then(
-      res => {
-        if (currentGeneration !== contentGeneration || bookUrl !== store.readingBook.bookUrl) {
-          return
-        }
-        if (reloadChapter && index !== chapterIndex.value) {
-          return
-        }
-        if (res.data.isSuccess) {
-          const data = res.data.data
-          const content = data.split(/\n+/)
-          chapterData.value.push({ index, content, title, rawContent: data })
-          if (reloadChapter && effectiveMode.value === 'text') toChapterPos(chapterPos)
-        } else {
-          toast.error(res.data.errorMsg)
-          const content = [res.data.errorMsg]
-          chapterData.value.push({ index, content, title, rawContent: res.data.errorMsg })
-        }
-        store.setContentLoading(true)
-        noPoint.value = false
-        store.setShowContent(true)
-        if (!res.data.isSuccess) {
-          throw res.data
-        }
-      },
-      err => {
-        if (currentGeneration !== contentGeneration || bookUrl !== store.readingBook.bookUrl) {
-          return
-        }
-        if (reloadChapter && index !== chapterIndex.value) {
-          return
-        }
-        const content = ['获取章节内容失败！']
-        chapterData.value.push({ index, content, title, rawContent: '获取章节内容失败！' })
-        store.setShowContent(true)
-        throw err
-      },
-    ),
-  )
+  const task = (async () => {
+    try {
+      const res = await API.getBookContent(bookUrl, bookOrigin, targetChapterIndex, chapterUrl, refresh)
+      if (!isCurrentRequest()) return
+      if (!res.data.isSuccess) {
+        toast.error(res.data.errorMsg || '获取正文失败')
+        return
+      }
+      const data = res.data.data
+      chapterData.value.push({
+        index,
+        url: chapterUrl,
+        content: data.split(/\n+/),
+        title,
+        rawContent: data,
+      })
+      if (reloadChapter && effectiveMode.value === 'text') toChapterPos(chapterPos)
+      store.setContentLoading(true)
+      noPoint.value = false
+      store.setShowContent(true)
+    } catch (e) {
+      if (!isCurrentRequest()) return
+      console.error('[BookChapter] 获取章节正文失败:', e)
+      toast.error(e instanceof Error && e.message ? e.message : '获取正文失败')
+    }
+  })()
+  loadingWrapper(task)
+  return task
 }
 
 const reParseCurrentChapter = () => {
-  if (catalog.value.length === 0) return
+  if (!catalog.value.length) return
+  const index = resolveCurrentPosition()
+  if (index < 0) {
+    toast.error('当前章节已从目录中移除，请重新选择章节')
+    return
+  }
   toast.info('正在刷新当前章节正文...')
-  getContent(chapterIndex.value, true, 0, true)
+  void getContent(index, true, 0, true)
 }
 
 const chapter = ref()
@@ -528,68 +559,85 @@ const toChapterPos = (pos: number) => {
   })
 }
 
-const onComicPageChange = (_cIndex: number, pageIndex: number) => {
-  saveReadingBookProgressToBrowser(chapterIndex.value, pageIndex)
-  saveBookProgressThrottle()
-}
-
 const onAudioProgress = (posSec: number, targetChapterIndex?: number) => {
-  if (typeof targetChapterIndex === 'number' && targetChapterIndex !== chapterIndex.value) {
+  if (typeof targetChapterIndex === 'number' && targetChapterIndex !== activeChapterIndex.value) {
     return
   }
-  saveReadingBookProgressToBrowser(chapterIndex.value, posSec)
+  if (activeChapterIndex.value < 0) return
+  saveReadingBookProgressToBrowser(
+    activeChapterIndex.value,
+    posSec,
+    activeCatalogChapter.value?.url,
+  )
   saveBookProgressThrottle()
 }
 
 const saveBookProgressThrottle = useThrottleFn(
-  () => store.saveBookProgress(),
+  () => {
+    void queueProgress()
+  },
   60000,
 )
 
 const onReadedLengthChange = (index: number, pos: number) => {
-  saveReadingBookProgressToBrowser(index, pos)
+  const chapterUrl = catalog.value[index]?.url
+  if (!chapterUrl) return
+  saveReadingBookProgressToBrowser(index, pos, chapterUrl)
   saveBookProgressThrottle()
 }
 
 watchEffect(() => {
-  document.title = catalog.value[chapterIndex.value]?.title || document.title
+  document.title = activeCatalogChapter.value?.title || document.title
 })
 
-const saveReadingBookProgressToBrowser = (index: number, pos: number) => {
+const saveReadingBookProgressToBrowser = (index: number, pos: number, chapterUrl?: string) => {
   chapterIndex.value = index
   chapterPos.value = pos
+  const url = chapterUrl || catalog.value[index]?.url
+  if (url) store.readingBook.chapterUrl = url
 }
 
 const onVisibilityChange = () => {
-  const _bookProgress = bookProgress.value
-  if (document.visibilityState == 'hidden' && _bookProgress) {
-    store.saveBookProgress()
+  if (document.visibilityState !== 'hidden') return
+  if (store.readingBook.isSeachBook === true) {
+    void queueProgress()
+  } else {
+    store.saveBookProgressWithBeacon()
   }
 }
 
 const toNextChapter = () => {
-  store.setContentLoading(true)
-  const index = chapterIndex.value + 1
-  if (typeof catalog.value[index] !== 'undefined') {
+  const index = resolveCurrentPosition()
+  if (index < 0) {
+    toast.error('当前章节已从目录中移除，请重新选择章节')
+    return
+  }
+  const nextIndex = index + 1
+  if (catalog.value[nextIndex]?.url) {
+    store.setContentLoading(true)
     toast.info('下一章')
-    getContent(index)
-    store.saveBookProgress()
+    void getContent(nextIndex)
+    void queueProgress()
   } else {
     toast.error('本章是最后一章')
   }
 }
 const toPreChapter = () => {
-  store.setContentLoading(true)
-  const index = chapterIndex.value - 1
-  if (typeof catalog.value[index] !== 'undefined') {
+  const index = resolveCurrentPosition()
+  if (index < 0) {
+    toast.error('当前章节已从目录中移除，请重新选择章节')
+    return
+  }
+  const prevIndex = index - 1
+  if (catalog.value[prevIndex]?.url) {
+    store.setContentLoading(true)
     toast.info('上一章')
-    getContent(index)
-    store.saveBookProgress()
+    void getContent(prevIndex)
+    void queueProgress()
   } else {
     toast.error('本章是第一章')
   }
 }
-
 let canJump = true
 const handleKeyPress = (event: KeyboardEvent) => {
   if (!canJump) return
@@ -652,8 +700,9 @@ const currentJsLibElements: HTMLElement[] = []
 const cleanJsLib = () => {
   document.querySelectorAll('[data-legado-jslib]').forEach(el => el.remove())
   currentJsLibElements.length = 0
-  if ((window as any).__LEGADO_SOURCE__) {
-    delete (window as any).__LEGADO_SOURCE__
+  const legadoWindow = window as LegadoWindow
+  if (legadoWindow.__LEGADO_SOURCE__) {
+    delete legadoWindow.__LEGADO_SOURCE__
   }
 }
 
@@ -664,7 +713,7 @@ const loadSourceJsLib = async (originUrl: string) => {
   const currentGen = ++jsLibGeneration
 
   try {
-    let source: any = undefined
+    let source: Source | RawSource | undefined
     try {
       const resp = await API.getSource(originUrl)
       if (resp.data.isSuccess && resp.data.data) {
@@ -677,7 +726,7 @@ const loadSourceJsLib = async (originUrl: string) => {
     if (!source) {
       const allResp = await API.getSources()
       if (allResp.data.isSuccess && Array.isArray(allResp.data.data)) {
-        source = allResp.data.data.find((s: any) => s.bookSourceUrl === originUrl)
+        source = allResp.data.data.find(s => s.bookSourceUrl === originUrl)
       }
     }
 
@@ -691,7 +740,7 @@ const loadSourceJsLib = async (originUrl: string) => {
     const jsLib = source?.jsLib?.trim()
     if (!jsLib) return
 
-    ;(window as any).__LEGADO_SOURCE__ = {
+    ;(window as LegadoWindow).__LEGADO_SOURCE__ = {
       bookSourceUrl: source?.bookSourceUrl,
       bookSourceName: source?.bookSourceName,
       bookSourceGroup: source?.bookSourceGroup,
@@ -755,20 +804,72 @@ const loadSourceJsLib = async (originUrl: string) => {
   }
 }
 
-onMounted(async () => {
+let catalogTask: Promise<unknown> | null = null
+let progressTask: Promise<boolean> = Promise.resolve(true)
+const queueProgress = (): Promise<boolean> => {
+  if (!isComponentMounted) return Promise.resolve(true)
+  const task = progressTask.then(() => store.saveBookProgress())
+  progressTask = task
+  return task
+}
+const attachPageListeners = () => {
+  window.addEventListener('keyup', handleKeyPress)
+  window.addEventListener('keydown', ignoreKeyPress)
+  document.addEventListener('visibilitychange', onVisibilityChange)
+  scrollObserver = new IntersectionObserver(onReachBottom, {
+    rootMargin: '-100% 0% 20% 0%',
+  })
+  if (infiniteLoading.value === true && effectiveMode.value === 'text') {
+    scrollObserver.observe(loading.value)
+  }
+}
+const detachPageListeners = () => {
+  window.removeEventListener('keyup', handleKeyPress)
+  window.removeEventListener('keydown', ignoreKeyPress)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+  scrollObserver?.disconnect()
+  scrollObserver = null
+}
+
+const openCurrentChapter = () => {
+  const index = resolveCurrentPosition()
+  if (index < 0) {
+    toast.error(store.readingBook.chapterUrl
+      ? '当前章节已从目录中移除，请重新选择章节'
+      : '当前章节已不存在，请刷新目录后重试')
+    return
+  }
+  document.title = `${store.readingBook.name} | ${catalog.value[index].title}`
+  void getContent(index, true, chapterPos.value)
+}
+
+const loadCatalog = () => {
+  const task = store.loadWebCatalog(store.readingBook)
+    .then(() => {
+      if (isComponentMounted && !currentChapterItem.value) openCurrentChapter()
+    }).catch(error => {
+      console.error('[BookChapter] 加载目录失败:', error)
+      toast.error(error instanceof Error && error.message ? error.message : '加载目录失败')
+    }).finally(() => {
+      catalogTask = null
+    })
+  catalogTask = task
+  return loadingWrapper(task)
+}
+
+onMounted(() => {
   isComponentMounted = true
-  await store.loadWebConfig()
   const bookUrl = sessionStorage.getItem('bookUrl')
   const name = sessionStorage.getItem('bookName')
-  const author = sessionStorage.getItem('bookAuthor')
   const chapterIndex = Number(sessionStorage.getItem('chapterIndex') || 0)
   const chapterPos = Number(sessionStorage.getItem('chapterPos') || 0)
+  const chapterUrl = sessionStorage.getItem('chapterUrl') || ''
   const isSeachBook = sessionStorage.getItem('isSeachBook') === 'true'
   const origin = sessionStorage.getItem('bookOrigin') || store.shelf.find(b => b.bookUrl === bookUrl)?.origin || ''
 
   const storedBookType = Number(sessionStorage.getItem('bookType') || 0)
   const storedBookCover = sessionStorage.getItem('bookCover') || ''
-  const shelfBook = store.shelf.find(b => b.bookUrl === bookUrl)
+  const shelfBook = store.shelf.find(b => b.bookUrl === bookUrl && (b.origin || '') === origin)
 
   bookType.value = storedBookType || shelfBook?.type || 0
   const cover = storedBookCover || shelfBook?.coverUrl || ''
@@ -777,40 +878,33 @@ onMounted(async () => {
     loadSourceJsLib(origin)
   }
 
-  if (isNullOrBlank(bookUrl) || isNullOrBlank(name) || author === null) {
+  const storedAuthor = sessionStorage.getItem('bookAuthor')
+  if (isNullOrBlank(bookUrl) || isNullOrBlank(name) || storedAuthor === null) {
     toast.warning('书籍信息为空，即将自动返回书架页面...')
     return setTimeout(toShelf, 500)
   }
   const book: typeof store.readingBook = {
     bookUrl: bookUrl!,
     name: name!,
-    author: author!,
+    author: storedAuthor,
     chapterIndex,
     chapterPos,
+    chapterUrl: chapterUrl || undefined,
     isSeachBook,
     type: bookType.value,
     coverUrl: cover,
     origin,
   }
-  onResize()
-  window.addEventListener('resize', onResize)
-  loadingWrapper(
-    store.loadWebCatalog(book).then(chapters => {
-      store.setReadingBook(book)
-      getContent(chapterIndex, true, chapterPos)
-      window.addEventListener('keyup', handleKeyPress)
-      window.addEventListener('keydown', ignoreKeyPress)
-      document.addEventListener('visibilitychange', onVisibilityChange)
-      scrollObserver = new IntersectionObserver(onReachBottom, {
-        rootMargin: '-100% 0% 20% 0%',
-      })
-      if (infiniteLoading.value === true && effectiveMode.value === 'text') {
-        scrollObserver.observe(loading.value)
-      }
-      document.title = '...'
-      document.title = (name as string) + ' | ' + chapters[chapterIndex].title
-    }),
-  )
+  store.setReadingBook(book)
+  catalogTask = store.loadWebConfig().then(() => {
+    onResize()
+    window.addEventListener('resize', onResize)
+    attachPageListeners()
+    return loadCatalog()
+  }).catch(error => {
+    console.error('[BookChapter] 加载阅读配置失败:', error)
+    toast.error(error instanceof Error && error.message ? error.message : '加载阅读配置失败')
+  })
 })
 
 onUnmounted(() => {
@@ -818,67 +912,56 @@ onUnmounted(() => {
   jsLibGeneration++
   contentGeneration++
   cleanJsLib()
-  window.removeEventListener('keyup', handleKeyPress)
-  window.removeEventListener('keydown', ignoreKeyPress)
+  detachPageListeners()
   window.removeEventListener('resize', onResize)
-  document.removeEventListener('visibilitychange', onVisibilityChange)
   readSettingsVisible.value = false
   popCataVisible.value = false
-  scrollObserver?.disconnect()
-  scrollObserver = null
 })
 
-let isConfirming = false
-const addToBookShelfConfirm = async () => {
-  if (isConfirming) return
+const addToBookShelfConfirm = async (): Promise<boolean> => {
   const book = store.readingBook
-  const isAlreadyInShelf = store.shelf.some(b => b.bookUrl === book.bookUrl)
-  if (isAlreadyInShelf) {
-    book.isSeachBook = false
+  try {
+    const preview = book.isSeachBook === true
+    let confirmed = false
+    if (preview) {
+      confirmed = await msgbox.confirm(
+        `是否将《${book.name}》放入书架？`,
+        '放入书架',
+        { closeOnHashChange: false },
+      ).then(() => true, () => false)
+    }
+    await catalogTask
+    await progressTask
+    if (!preview) return !store.bookProgress || store.saveBookProgress()
+    if (!confirmed) {
+      const resp = await API.deleteBook(book)
+      if (!resp.data.isSuccess) {
+        toast.error(resp.data.errorMsg || '清理临时书籍失败')
+        return false
+      }
+      store.discardPreview(book.bookUrl, book.origin)
+      return true
+    }
+    if (!(await store.saveBookProgress())) {
+      if (!store.bookProgress) toast.error('当前章节已不存在，请重新加载目录')
+      return false
+    }
+    const resp = await API.saveBook(book)
+    if (!resp.data.isSuccess) {
+      toast.error(resp.data.errorMsg || '保存书籍失败，临时记录已保留')
+      return false
+    }
     isSeachBook.value = false
     sessionStorage.removeItem('isSeachBook')
-    return
-  }
-  if (book.isSeachBook === true || isSeachBook.value === true) {
-    isConfirming = true
-    try {
-      try {
-        await msgbox.confirm(
-          `是否将《${book.name}》放入书架？`,
-          '放入书架',
-          { closeOnHashChange: false },
-        )
-      } catch {
-        const resp = await API.deleteBook(book)
-        if (!resp.data.isSuccess) {
-          toast.error(resp.data.errorMsg || '清理临时书籍失败')
-          return
-        }
-        book.isSeachBook = false
-        isSeachBook.value = false
-        sessionStorage.removeItem('isSeachBook')
-        return
-      }
-
-      try {
-        const resp = await API.saveBook(book)
-        if (!resp.data.isSuccess) throw new Error(resp.data.errorMsg || '保存书籍失败')
-        book.isSeachBook = false
-        isSeachBook.value = false
-        sessionStorage.removeItem('isSeachBook')
-        await store.loadBookShelf(undefined, true)
-      } catch (error: any) {
-        toast.error(error?.message || '保存书籍失败，临时记录已保留')
-      }
-    } finally {
-      isConfirming = false
-    }
+    await store.loadBookShelf(undefined, true)
+    return true
+  } catch (error: unknown) {
+    toast.error(error instanceof Error && error.message ? error.message : '保存书籍失败，临时记录已保留')
+    return false
   }
 }
-onBeforeRouteLeave(async () => {
-  window.removeEventListener('keyup', handleKeyPress)
-  await addToBookShelfConfirm()
-})
+
+onBeforeRouteLeave(() => addToBookShelfConfirm())
 </script>
 
 <style lang="scss" scoped>

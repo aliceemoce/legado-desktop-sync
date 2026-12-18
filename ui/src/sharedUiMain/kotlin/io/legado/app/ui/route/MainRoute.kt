@@ -1,12 +1,8 @@
 package io.legado.app.ui.route
 
-import androidx.compose.animation.core.Easing
-import androidx.compose.foundation.MutatePriority
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.gestures.FlingBehavior
-import androidx.compose.foundation.gestures.ScrollScope
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -21,9 +17,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PageSize
+import androidx.compose.foundation.pager.PagerDefaults
+import androidx.compose.foundation.pager.PagerSnapDistance
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material.CircularProgressIndicator
 import androidx.compose.material.Icon
 import androidx.compose.material.IconButton
@@ -41,16 +40,12 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.legado.app.constant.BottomNavTag
@@ -93,8 +88,10 @@ import io.legado.app.ui.compose.component.AlertButton
 import io.legado.app.ui.compose.component.AppAlertDialog
 import io.legado.app.ui.compose.component.AppSelectorDialog
 import io.legado.app.ui.compose.component.ExploreOptionsRow
-import io.legado.app.ui.compose.component.horizontalMouseWheel
+import io.legado.app.ui.compose.component.horizontalPagerMouseWheel
 import io.legado.app.ui.compose.component.listItemFocus
+import io.legado.app.ui.compose.component.rememberPagerEdgeFlingBehavior
+import io.legado.app.ui.compose.component.rememberPagerHandoffNestedScrollConnection
 import io.legado.app.ui.compose.platform.AppBackHandler
 import io.legado.app.ui.compose.platform.LocalEventBusProvider
 import io.legado.app.ui.compose.platform.platformStatusBarPadding
@@ -111,7 +108,9 @@ import io.legado.app.ui.main.explore.ExploreUiEvent
 import io.legado.app.ui.main.explore.ExploreUiState
 import io.legado.app.ui.main.home.HomeScreen
 import io.legado.app.ui.main.home.HomeScreenModel
+import io.legado.app.ui.main.home.HomeSectionAddDialog
 import io.legado.app.ui.main.home.HomeSectionManageDialog
+import io.legado.app.ui.main.home.HomeTabEditDialog
 import io.legado.app.ui.main.home.HomeTabManageDialog
 import io.legado.app.ui.main.home.SectionCoverRow
 import io.legado.app.ui.main.home.SectionTitleRow
@@ -158,7 +157,7 @@ import legado.ui.generated.resources.draw
 import legado.ui.generated.resources.empty
 import legado.ui.generated.resources.error
 import legado.ui.generated.resources.help
-import legado.ui.generated.resources.home_source_invalid
+import legado.ui.generated.resources.error_load_msg
 import legado.ui.generated.resources.explore_option_invalidated
 import legado.ui.generated.resources.ic_help
 import legado.ui.generated.resources.import_bookshelf
@@ -170,8 +169,6 @@ import legado.ui.generated.resources.sure_del
 import legado.ui.generated.resources.web_service_desc
 import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.compose.resources.stringResource
-import kotlin.math.abs
-import kotlin.math.roundToInt
 
 /**
  * 主界面 shared 路由入口。
@@ -477,9 +474,11 @@ private fun HomeTabContent(
 ) {
     val state by screenModel.state.collectAsState()
     val scope = rememberCoroutineScope()
-    // 顶栏两个管理入口的弹窗态由 ScreenModel 持有, 本 Route 据此渲染 shared 对话框
+    // 顶栏入口的弹窗态由 ScreenModel 持有, 本 Route 据此渲染 shared 对话框
+    val addSectionOf by screenModel.addSectionOf.collectAsState()
     val manageSectionOf by screenModel.manageSectionOf.collectAsState()
     val manageTab by screenModel.manageTab.collectAsState()
+    val editTab by screenModel.editTab.collectAsState()
 
     // 对照 HomeTabFragment.sectionCallback.onBookClick 的分流
     // sharedToken: 被点封面自签的页转场配对 token (只有进详情/音频页时才交给导航)
@@ -501,7 +500,7 @@ private fun HomeTabContent(
                 section = section,
                 books = state.sectionBooks[homeSectionKey(tabTitle, section.id)] ?: emptyList(),
                 loading = state.sectionLoading[homeSectionKey(tabTitle, section.id)] == true,
-                error = state.sectionError[homeSectionKey(tabTitle, section.id)] == true,
+                errorMessage = state.sectionError[homeSectionKey(tabTitle, section.id)],
                 invalidated = state.sectionInvalidated[homeSectionKey(tabTitle, section.id)] == true,
                 options = state.sectionOptions[homeSectionKey(tabTitle, section.id)] ?: emptyList(),
                 onOptionSelect = { name, value ->
@@ -523,7 +522,7 @@ private fun HomeTabContent(
                 section = section,
                 options = state.sectionOptions[homeSectionKey(tabTitle, section.id)] ?: emptyList(),
                 invalidated = state.sectionInvalidated[homeSectionKey(tabTitle, section.id)] == true,
-                error = state.sectionError[homeSectionKey(tabTitle, section.id)] == true,
+                errorMessage = state.sectionError[homeSectionKey(tabTitle, section.id)],
                 onOptionSelect = { name, value ->
                     screenModel.onSectionOptionSelect(tabTitle, section, name, value)
                 },
@@ -548,16 +547,30 @@ private fun HomeTabContent(
         },
     )
 
-    // 顶栏"管理展示项" (对照 main_home 菜单 menu_manage_section)
+    // 顶栏"添加栏目"流程: 目标分组为点开时的当前分组
+    addSectionOf?.let { tabTitle ->
+        HomeSectionAddDialog(
+            tabTitle = tabTitle,
+            onDismiss = { screenModel.closeAddSection() },
+        )
+    }
+    // 顶栏"栏目管理" (对照 main_home 菜单 menu_manage_section)
     manageSectionOf?.let { tabTitle ->
         HomeSectionManageDialog(
             tabTitle = tabTitle,
             onDismiss = { screenModel.closeManageSection() },
         )
     }
-    // 顶栏"管理分组" (对照 main_home 菜单 menu_manage_tab)
+    // 顶栏"分组管理" (对照 main_home 菜单 menu_manage_tab)
     if (manageTab) {
         HomeTabManageDialog(onDismiss = { screenModel.closeManageTab() })
+    }
+    // 长按分组 tab → 编辑该分组 (重命名/删除)
+    editTab?.let { tabTitle ->
+        HomeTabEditDialog(
+            oldTitle = tabTitle,
+            onDismiss = { screenModel.closeEditTab() },
+        )
     }
 }
 
@@ -608,7 +621,7 @@ private suspend fun openExploreShow(section: HomeSection, navigator: AppNavigato
     if (source != null) {
         val searchKey = section.searchKey
         if (searchKey != null) {
-            navigator.push(AppRoute.SourceSearchShow(source, searchKey))
+            navigator.push(AppRoute.SourceSearchShow(source, searchKey, section.tagValues, section.tagNames))
         } else {
             navigator.push(AppRoute.ExploreShow(source, section.exploreName, section.exploreUrl))
         }
@@ -623,7 +636,7 @@ private fun HomeSectionBlock(
     section: HomeSection,
     books: List<SearchBook>,
     loading: Boolean,
-    error: Boolean,
+    errorMessage: String?,
     invalidated: Boolean,
     options: List<ExploreOptionUiState>,
     onOptionSelect: (String, String) -> Unit,
@@ -633,8 +646,6 @@ private fun HomeSectionBlock(
     onBookLongClick: (SearchBook, String?) -> Unit,
     onMoreClick: () -> Unit,
 ) {
-    // 对照 LoadMoreView.showErrorDialog: 错误占位点击弹对话框 (原版无 retry 监听, 无按钮)
-    var showErrorDialog by remember { mutableStateOf(false) }
     // 稳定化回调: 上层槽每次调用都新建 lambda 实例, 直接透传时数据未变也会全量重组本区块
     val currentOnOptionSelect = rememberUpdatedState(onOptionSelect)
     val stableOnOptionSelect: (String, String) -> Unit =
@@ -670,10 +681,7 @@ private fun HomeSectionBlock(
                 text = stringResource(Res.string.explore_option_invalidated),
             )
 
-            error -> SectionStateText(
-                text = stringResource(Res.string.home_source_invalid),
-                onClick = { showErrorDialog = true },
-            )
+            errorMessage != null -> HomeSectionError(errorMessage)
 
             books.isEmpty() -> if (loading) {
                 SectionStateLoading()
@@ -696,14 +704,6 @@ private fun HomeSectionBlock(
                 else -> HomeRankList(books, stableOnBookClick, stableOnBookLongClick, blockId)
             }
         }
-    }
-    // 对照 LoadMoreView.showErrorDialog: 标题"错误" + 书源无效, 无按钮
-    if (showErrorDialog) {
-        AppAlertDialog(
-            onDismissRequest = { showErrorDialog = false },
-            title = stringResource(Res.string.error),
-            message = stringResource(Res.string.home_source_invalid),
-        )
     }
 }
 
@@ -734,6 +734,32 @@ private fun SectionStateText(text: String, onClick: (() -> Unit)? = null) {
             .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
             .padding(vertical = DesignTokens.spacingMd),
     )
+}
+
+/**
+ * 展示项加载失败占位 + 点击固定详情 (普通区块与无限流共用同一展示规则)。
+ *
+ * 占位显示真实消息首行; 空白 (失败无详情) 只显示普通加载失败文案且不提供点击。
+ * 完整消息走既有 TextDialog, 内容在点击那一刻固定; 详情属于本次失败占位, 该区块
+ * 转入成功/其他状态而离开组合时随之消失, 不做保活、不自动重弹。
+ */
+@Composable
+private fun HomeSectionError(errorMessage: String) {
+    var errorDetail by remember { mutableStateOf<String?>(null) }
+    val detail = errorMessage.takeIf { it.isNotBlank() }
+    val errorLoadLine = detail?.lineSequence()?.firstOrNull()?.takeIf { it.isNotBlank() }
+        ?: stringResource(Res.string.error_load_msg, "")
+    SectionStateText(
+        text = errorLoadLine,
+        onClick = detail?.let { message -> { errorDetail = message } },
+    )
+    errorDetail?.let { message ->
+        TextDialog(
+            title = stringResource(Res.string.error),
+            content = message,
+            onDismiss = { errorDetail = null },
+        )
+    }
 }
 
 /** 对照 HomeSectionAdapter.RANK_LIMIT: 排行榜样式仅展示前 N 名 */
@@ -782,15 +808,18 @@ private fun HomeRankList(
 }
 
 /**
- * 四行样式 (对照 FourColumnAdapter): 书籍按 4 本一列切块, 横向翻列, 每列最多 4 本;
+ * 四行样式 (对照 FourColumnAdapter): 书籍按 4 本一列切块, 每列最多 4 本;
  * 每列内部走无序号的 [HomeRankItem] (原版 FourColumnVH 内嵌 RankBookAdapter(showRank=false))。
- * 列宽 220dp 对齐原版 FourColumnAdapter.onCreateViewHolder;
- * 惰性横向列表一次只组合可见列, 不再按结果总条数切块并全部组合;
- * fling 与吸附用 [StartSnapFlingBehavior] + [ColumnSnapEffect] 对照原版
- * Horizontal rv + StartSnapHelper(): fling 最多翻 ±1 列 + 90ms/inch 黏滞减速 +
- * 停止时半列规则吸附 (见 StartSnapHelper.findTargetSnapPosition / createScroller / findSnapView)。
- * 鼠标悬停支持滚轮横向平移。
+ * 页级滑动复用 Compose Foundation 的 HorizontalPager: 一页一列 4 本, 列宽 220dp, 水平 padding
+ * 保持现有间距, 末列完整可见; 自身拖动/惯性/吸附/中断走库的 PagerDefaults.flingBehavior +
+ * PagerSnapDistance.atMost(1) 只限制释放后的 fling 惯性目标; 低速松手（包括手指已拖过多列）
+ * 按库的位置阈值落列, 不再自写减速曲线或停止后二次吸附。
+ * 普通竖向滚轮按原倍率横移, 连续累积位移, 停止时保留实际偏移、不吸附。
+ * 到头后继续同方向横滑时, 剩余拖动与抬手速度经同轴嵌套连接交给 Home 分组 pager。
  */
+private val HomeFourColumnWidth = 220.dp
+private val HomeFourColumnPageSize = PageSize.Fixed(HomeFourColumnWidth)
+
 @Composable
 private fun HomeFourRow(
     books: List<SearchBook>,
@@ -798,193 +827,38 @@ private fun HomeFourRow(
     onBookLongClick: (SearchBook, String?) -> Unit,
     blockId: String,
 ) {
-    val density = LocalDensity.current
-    val itemWidthPx = with(density) { 220.dp.toPx() }
     val columns = remember(books) { books.chunked(4) }
-    val listState = rememberLazyListState()
-    // fling 限位/黏滞 (对照 StartSnapHelper): 依赖列数, 列数变化时重建
-    val flingBehavior = remember(columns.size, itemWidthPx, density) {
-        StartSnapFlingBehavior(listState, itemWidthPx, columns.size - 1, density)
-    }
-    LazyRow(
-        state = listState,
-        flingBehavior = flingBehavior,
+    val pagerState = rememberPagerState { columns.size }
+    val flingBehavior = rememberPagerEdgeFlingBehavior(
+        state = pagerState,
+        delegate = PagerDefaults.flingBehavior(
+            state = pagerState,
+            pagerSnapDistance = PagerSnapDistance.atMost(1),
+        ),
+    )
+    val nestedScrollConnection = rememberPagerHandoffNestedScrollConnection(pagerState)
+    HorizontalPager(
+        state = pagerState,
+        pageSize = HomeFourColumnPageSize,
+        contentPadding = PaddingValues(horizontal = DesignTokens.spacingDefault),
+        verticalAlignment = Alignment.Top,
         modifier = Modifier
             .fillMaxWidth()
-            .horizontalMouseWheel(listState),
-        contentPadding = PaddingValues(horizontal = DesignTokens.spacingDefault),
-    ) {
-        items(columns) { column ->
-            Column(Modifier.width(220.dp)) {
-                column.forEach { book ->
-                    // 共享配对身份按条目下发 (被点的封面 = 出发端, token 由页面+区块+条目派生)
-                    val binding = rememberSharedCoverSourceBinding(book.bookUrl, blockId)
-                    CompositionLocalProvider(LocalSharedCoverBinding provides binding) {
-                        HomeRankItem(0, book, false, onBookClick, onBookLongClick, binding)
-                    }
+            .horizontalPagerMouseWheel(pagerState),
+        flingBehavior = flingBehavior,
+        pageNestedScrollConnection = nestedScrollConnection,
+    ) { page ->
+        val column = columns.getOrNull(page) ?: return@HorizontalPager
+        Column(Modifier.width(HomeFourColumnWidth)) {
+            column.forEach { book ->
+                // 共享配对身份按条目下发 (被点的封面 = 出发端, token 由页面+区块+条目派生)
+                val binding = rememberSharedCoverSourceBinding(book.bookUrl, blockId)
+                CompositionLocalProvider(LocalSharedCoverBinding provides binding) {
+                    HomeRankItem(0, book, false, onBookClick, onBookLongClick, binding)
                 }
             }
         }
     }
-    // 停止吸附: 滚动/惯性滑动停止时吸最近列 (对照原版 StartSnapHelper.findSnapView)
-    ColumnSnapEffect(listState, itemWidthPx, columns.size - 1, density)
-}
-
-/**
- * fling 限位 + 黏滞减速 (对照原版 StartSnapHelper.findTargetSnapPosition + createScroller):
- * - findTargetSnapPosition: 无论 fling 速度多大, 落点最多与当前列相差一列
- *   (velocityX > 0 → firstPos + 1; velocityX < 0 → 已对齐时 firstPos - 1, 否则 firstPos;
- *   0 速度不参与限位, 交给停止吸附);
- * - createScroller: 90ms/inch + DecelerateInterpolator 的黏滞减速 (默认 25ms/inch 偏滑),
- *   这里用相同速率曲线把 fling 动画换成受限平滑滚动。
- */
-private class StartSnapFlingBehavior(
-    private val listState: LazyListState,
-    private val itemWidthPx: Float,
-    private val maxCol: Int,
-    private val density: Density,
-) : FlingBehavior {
-
-    override suspend fun ScrollScope.performFling(initialVelocity: Float): Float {
-        if (maxCol <= 0 || initialVelocity == 0f) return 0f
-        // 首次布局未完成时没有可用的列位置, 不参与限位
-        if (listState.layoutInfo.visibleItemsInfo.isEmpty()) return 0f
-        // 列宽固定, 当前位移 = 首列索引×列宽 + 首列被起始边裁掉的宽度;
-        // 接近 0 表示当前已对齐到首列 (原版 aligned = clipped <= itemWidth/10)
-        val firstPos = listState.firstVisibleItemIndex
-        val clipped = listState.firstVisibleItemScrollOffset.toFloat()
-        val startPos = firstPos * itemWidthPx + clipped
-        val aligned = clipped <= itemWidthPx / 10f
-        val targetCol = when {
-            initialVelocity > 0f -> firstPos + 1
-            else -> if (aligned) firstPos - 1 else firstPos
-        }.coerceIn(0, maxCol)
-        stickyScrollTo(startPos, targetCol * itemWidthPx, density)
-        // 限位滚动完全消费了 fling, 无剩余速度 (同 SnapFlingBehavior 的 NoVelocity = 0f)
-        return 0f
-    }
-}
-
-/**
- * 停止吸附 (对照原版 StartSnapHelper.findSnapView + calculateDistanceToFinalSnap):
- * 滚动/惯性滑动停止时, 把最靠近起始边的列吸附对齐到容器起始边。
- *
- * 语义对齐:
- * - round 取最近列 == 原版 findSnapView 的"首列露出不足半列切下一列"
- *   (首列露出 w/2 及以上 → round 吸回当前列, 不足 w/2 → round 切下一列);
- * - 已到末尾 (不能再向前滚, 末列已完全可见) 不做吸附: 最后一列顶不到起始边, 视为已就位;
- * - 吸附动画用同一黏滞曲线 (90ms/inch DecelerateInterpolator), 同 createScroller。
- *
- * snapshotFlow + distinctUntilChanged 天然防抖: 只在滚动停止 (true→false 下降沿)
- * 时触发一次; 已在对齐位时跳过, 避免动画自触发循环。
- */
-@Composable
-private fun ColumnSnapEffect(
-    listState: LazyListState,
-    itemWidthPx: Float,
-    maxCol: Int,
-    density: Density,
-) {
-    LaunchedEffect(listState, itemWidthPx, maxCol, density) {
-        snapshotFlow { listState.isScrollInProgress }
-            .distinctUntilChanged()
-            .collect { scrolling ->
-                if (scrolling) return@collect
-                // 预判有无吸附可做 (不做则不起任务); 真正的目标在持有 mutation 内重算
-                val hasWork = snapTargetPx(
-                    firstVisibleItemIndex = listState.firstVisibleItemIndex,
-                    firstVisibleItemScrollOffset = listState.firstVisibleItemScrollOffset,
-                    itemWidthPx = itemWidthPx,
-                    maxCol = maxCol,
-                    // 首次布局完成前 layoutInfo 为空且 canScrollForward 恒为 false, 不能据此判末尾
-                    layoutReady = listState.layoutInfo.visibleItemsInfo.isNotEmpty(),
-                    canScrollForward = listState.canScrollForward,
-                ) != null
-                if (!hasWork) return@collect
-                // 吸附动画单独起 Job, 且整段动画在一个 mutation 内走完:
-                // 用户输入抢占只终止本次完整动画, snapshotFlow 观察管线继续工作
-                launch {
-                    listState.scroll(scrollPriority = MutatePriority.Default) {
-                        val start =
-                            listState.firstVisibleItemIndex * itemWidthPx +
-                                listState.firstVisibleItemScrollOffset
-                        val target = snapTargetPx(
-                            firstVisibleItemIndex = listState.firstVisibleItemIndex,
-                            firstVisibleItemScrollOffset = listState.firstVisibleItemScrollOffset,
-                            itemWidthPx = itemWidthPx,
-                            maxCol = maxCol,
-                            layoutReady = listState.layoutInfo.visibleItemsInfo.isNotEmpty(),
-                            canScrollForward = listState.canScrollForward,
-                        ) ?: return@scroll
-                        stickyScrollTo(start, target, density)
-                    }
-                }
-            }
-    }
-}
-
-/**
- * 停止吸附的目标位移 (px); null = 本次不吸附。
- *
- * - 布局未就绪 (首次布局前 layoutInfo 为空): 不拿初态推断位置, 不吸附;
- * - 已不能再向前滚 (末列已完全可见): 最后一列顶不到起始边, 视为已就位, 不吸附;
- * - 已对齐 (半列以内): 不吸附, 避免空动画自触发循环。
- *
- * round 取最近列 == 原版 findSnapView 的"首列露出不足半列切下一列"。
- */
-internal fun snapTargetPx(
-    firstVisibleItemIndex: Int,
-    firstVisibleItemScrollOffset: Int,
-    itemWidthPx: Float,
-    maxCol: Int,
-    layoutReady: Boolean,
-    canScrollForward: Boolean,
-): Float? {
-    if (!layoutReady || maxCol <= 0 || itemWidthPx <= 0f) return null
-    if (!canScrollForward) return null
-    val current = firstVisibleItemIndex * itemWidthPx + firstVisibleItemScrollOffset
-    val nearest = (current / itemWidthPx).roundToInt().coerceIn(0, maxCol)
-    val target = nearest * itemWidthPx
-    if (abs(current - target) <= 0.5f) return null
-    return target
-}
-
-/**
- * 沿黏滞曲线把滚动位置从 [startPx] 走到 [targetPx], 返回实际被消费的位移。
- *
- * 调用方必须已持有一次 mutation (fling 由框架持有, 停止吸附由 `listState.scroll` 持有):
- * 整段动画共用这次 mutation, 抢占时才只有本次动画被终止。
- * 每帧的请求量按“目标位置 - 实际已走位置”算, 边界处被 clamp 后不会把请求距离当成已走距离。
- */
-private suspend fun ScrollScope.stickyScrollTo(
-    startPx: Float,
-    targetPx: Float,
-    density: Density,
-): Float {
-    val dist = targetPx - startPx
-    if (dist == 0f) return 0f
-    // 黏滞减速: 每英寸 90ms (原版 calculateSpeedPerPixel = 90 / densityDpi, 1 英寸 = 160dp)
-    val durationMs = (abs(dist) / (density.density * 160f) * 90f).toInt().coerceAtLeast(1)
-    val startTime = withFrameNanos { it }
-    var moved = 0f
-    while (true) {
-        val now = withFrameNanos { it }
-        val t = ((now - startTime) / 1_000_000f / durationMs).coerceIn(0f, 1f)
-        val wanted = startPx + dist * STICKY_DECELERATE.transform(t) - (startPx + moved)
-        if (wanted != 0f) {
-            val consumed = scrollBy(wanted)
-            moved += consumed
-            // 已到边界: 请求不再被消费, 本次动画到此为止 (不空转, 也不把请求量当已走量)
-            if (consumed == 0f) return moved
-        }
-        if (t >= 1f) break
-    }
-    return moved
-}
-
-/** 复刻 android.view.animation.DecelerateInterpolator: f(t) = 1 - (1-t)^2 (同 LrcViewShared.DECELERATE) */
-private val STICKY_DECELERATE: Easing = Easing { fraction ->
-    1f - (1f - fraction) * (1f - fraction)
 }
 
 /** 单条排行/四行条目 (对照 item_home_rank_book.xml: 序号 28dp + 70dp 封面 + 书名/作者) */
@@ -1071,7 +945,7 @@ private fun HomeInfiniteHeader(
     section: HomeSection,
     options: List<ExploreOptionUiState>,
     invalidated: Boolean,
-    error: Boolean,
+    errorMessage: String?,
     onOptionSelect: (String, String) -> Unit,
     onOptionsSelect: (String, Set<String>) -> Unit,
     onOptionReset: (String) -> Unit,
@@ -1101,8 +975,8 @@ private fun HomeInfiniteHeader(
         )
         if (invalidated) {
             SectionStateText(text = stringResource(Res.string.explore_option_invalidated))
-        } else if (error) {
-            SectionStateText(text = stringResource(Res.string.home_source_invalid))
+        } else if (errorMessage != null) {
+            HomeSectionError(errorMessage)
         }
     }
 }
@@ -1223,7 +1097,6 @@ private fun BookshelfTabContent(
 
     val callbacks = remember(navigator, currentGroupId) {
         BookshelfActionsCallbacks(
-            onRefresh = { viewModel.upToc() },
             onAddLocalBook = { navigator.push(AppRoute.ImportBook) },
             onAddRemoteBook = { navigator.push(AppRoute.RemoteBook) },
             onShowAddBookByUrlAlert = { showAddByUrl = true },
@@ -1411,7 +1284,7 @@ private fun ExploreTabContent(
                     if (source != null) {
                         val searchKey = pin.searchKey
                         if (searchKey != null) {
-                            navigator.push(AppRoute.SourceSearchShow(source, searchKey))
+                            navigator.push(AppRoute.SourceSearchShow(source, searchKey, pin.tagValues, pin.tagNames))
                         } else {
                             navigator.push(
                                 AppRoute.ExploreShow(
@@ -1505,7 +1378,7 @@ private fun ExploreTabContent(
         AppAlertDialog(
             onDismissRequest = { pendingRemovePin = null },
             title = stringResource(Res.string.draw),
-            message = stringResource(Res.string.sure_del) + "\n${pin.sourceName}-${pin.categoryName}",
+            message = stringResource(Res.string.sure_del) + "\n${pin.sourceName}-${pin.categoryName}${pin.tagSuffix()}",
             okButton = AlertButton(stringResource(Res.string.ok)) {
                 screenModel.dispatch(ExploreUiEvent.RemovePinned(pin))
             },

@@ -22,6 +22,7 @@ import io.legado.app.data.entities.BookGroup
 import io.legado.app.data.entities.BookSource
 import io.legado.app.data.entities.getRealBookSort
 import io.legado.app.help.book.BookHelpShared
+import io.legado.app.help.book.canDeleteLocalSourceFile
 import io.legado.app.help.book.isLocal
 import io.legado.app.help.book.removeType
 import io.legado.app.help.config.AppConfigProviders
@@ -30,6 +31,7 @@ import io.legado.app.help.coroutine.IoDispatcher
 import io.legado.app.help.service.ServiceLaunchers
 import io.legado.app.help.toast.Toasters
 import io.legado.app.model.CacheBookShared
+import io.legado.app.model.MediaCachedChapter
 import io.legado.app.ui.about.AppLogDialog
 import io.legado.app.ui.book.group.GroupEditDialog
 import io.legado.app.ui.book.group.GroupManageDialog
@@ -77,6 +79,8 @@ import legado.ui.generated.resources.loading
 import legado.ui.generated.resources.local_book
 import legado.ui.generated.resources.no_group
 import legado.ui.generated.resources.screen
+import legado.ui.generated.resources.selection_to_top
+import legado.ui.generated.resources.selection_unpin
 import org.jetbrains.compose.resources.stringResource
 
 /**
@@ -91,15 +95,7 @@ fun BookshelfManageRoute(
     screenModelStore: ScreenModelStore,
 ) {
     val route = entry.route as AppRoute.BookshelfManage
-    val scope = rememberCoroutineScope()
     val platform = PlatformCapabilityProviders.get()
-    // 批量换源/缓存扫描 VM (commonMain 下沉, 平台依赖经 BookshelfManagePlatformProviders 注入)
-    val manageVm = remember(entry) {
-        BookshelfManageViewModelShared(
-            scope = scope,
-            platform = BookshelfManagePlatformProviders.get(),
-        )
-    }
     val labels = rememberManageLabels()
     val screenLabel = stringResource(Res.string.screen)
     val noGroupLabel = stringResource(Res.string.no_group)
@@ -108,7 +104,7 @@ fun BookshelfManageRoute(
             screenLabel = screenLabel,
             noGroupLabel = noGroupLabel,
             // 对照原版 AppConfig.getBookSortByGroupId: 分组自定义排序 (bookSort>=0) 优先,
-            // 否则回退全局 bookshelfSort (3=手动排序可拖拽, canDrag 由 ScreenModel 解析)
+            // 否则回退全局 bookshelfSort
             resolveBookSort = { groupId ->
                 val group = runCatching {
                     AppDbProviders.get().bookGroupDao.getByID(groupId)
@@ -116,10 +112,12 @@ fun BookshelfManageRoute(
                 group?.getRealBookSort(AppConfigProviders.get().bookshelfSort)
                     ?: AppConfigProviders.get().bookshelfSort
             },
-            // 缓存文件扫描委托 shared VM (对照 app 端 viewModel.loadCacheFiles)
-            loadCacheFiles = { books -> manageVm.loadCacheFiles(books) },
+            platform = BookshelfManagePlatformProviders.get(),
         )
     }
+    // 扫描、事件合并、计数与批量操作走 ScreenModel 同一实例/scope; 拖选自动滚动走组合层 rememberCoroutineScope
+    val manageVm = screenModel.manageVm
+    val scope = screenModel.scope
     val uiState by screenModel.state.collectAsState()
 
     // 平台专属状态: downloadRunning (顶栏下载图标, 值变化才写去重)
@@ -141,10 +139,21 @@ fun BookshelfManageRoute(
             val running = CacheBookShared.isRun
             if (running != downloadRunning) downloadRunning = running
             // 秒级服务滴答 payload 为空串, 无对应行, 丢弃 (节流/去重)
-            val bookUrl = payload as? String
-            if (!bookUrl.isNullOrEmpty()) {
-                // 合并同书事件: 同 key 滴答递增
-                bookTicks[bookUrl] = (bookTicks[bookUrl] ?: 0) + 1
+            when (payload) {
+                is MediaCachedChapter -> {
+                    // 媒体本体刚落盘 (歌词-only/清单不算): 合并成功事件并只刷新对应行
+                    val book = payload.book
+                    manageVm.mergeCachedChapter(book, payload.chapterUrl)
+                    bookTicks[book.bookUrl] = (bookTicks[book.bookUrl] ?: 0) + 1
+                }
+
+                else -> {
+                    val bookUrl = payload as? String
+                    if (!bookUrl.isNullOrEmpty()) {
+                        // 合并同书事件: 同 key 滴答递增
+                        bookTicks[bookUrl] = (bookTicks[bookUrl] ?: 0) + 1
+                    }
+                }
             }
         }
     }
@@ -162,15 +171,15 @@ fun BookshelfManageRoute(
             val pair = payload as? Pair<*, *> ?: return@collect
             val book = pair.first as? Book ?: return@collect
             val chapter = pair.second as? BookChapter ?: return@collect
-            manageVm.cacheChapters[book.bookUrl]?.add(chapter.url)
+            manageVm.mergeCachedChapter(book, chapter.url)
             bookTicks[book.bookUrl] = (bookTicks[book.bookUrl] ?: 0) + 1
         }
     }
-    // 单本书缓存扫描完成 (对照 app 端 upAdapterLiveData.observe → notifyItemChanged)
+    // 单本书缓存扫描/失效 (对照 app 端 upAdapterLiveData.observe → notifyItemChanged)
     LaunchedEffect(Unit) {
-        manageVm.upAdapter.collect { urls ->
-            urls.forEach { url ->
-                bookTicks[url] = (bookTicks[url] ?: 0) + 1
+        manageVm.upAdapter.collect { keys ->
+            keys.forEach { key ->
+                bookTicks[key.bookUrl] = (bookTicks[key.bookUrl] ?: 0) + 1
             }
         }
     }
@@ -233,20 +242,24 @@ fun BookshelfManageRoute(
         uiState.groups.filter { it.groupId > 0 }.associate { it.groupId to it.groupName }
     }
 
+    // 导出开关: 切换后立即刷新勾选状态(对照原版每次打开菜单重读配置)
+    var exportUseReplace by remember { mutableStateOf(platform.exportUseReplace()) }
+    var enableCustomExport by remember { mutableStateOf(platform.enableCustomExport()) }
+    var exportToWebDav by remember { mutableStateOf(platform.exportToWebDav()) }
+
     // UiState → BookshelfManageState (不含 refreshTick/selected/downloadRunning:
     // 三者均已拆为独立状态, 事件/勾选不再重建本 state 实例, 不再整页重组)
-    val state = remember(uiState) {
+    val state = remember(uiState, exportUseReplace, enableCustomExport, exportToWebDav) {
         BookshelfManageState(
             books = uiState.books,
             searchKey = uiState.searchKey,
             searchHint = uiState.searchHint,
             bookshelfTypeFilter = uiState.bookshelfTypeFilter,
-            canDrag = uiState.canDrag,
             groups = uiState.groups,
-            // 导出开关读取平台持久化值 (对照 AppConfig.exportUseReplace 等)
-            exportUseReplace = platform.exportUseReplace(),
-            enableCustomExportChecked = platform.enableCustomExport(),
-            exportToWebDav = platform.exportToWebDav(),
+            // 导出开关使用页面内状态, 切换回调会同步更新
+            exportUseReplace = exportUseReplace,
+            enableCustomExportChecked = enableCustomExport,
+            exportToWebDav = exportToWebDav,
         )
     }
 
@@ -254,8 +267,6 @@ fun BookshelfManageRoute(
         BookshelfManageCallbacks(
             onBack = { navigator.pop() },
             onQueryChange = { screenModel.dispatch(BookshelfManageUiEvent.SetQuery(it)) },
-            onMove = { from, to -> screenModel.dispatch(BookshelfManageUiEvent.Move(from, to)) },
-            onPersistOrder = { screenModel.dispatch(BookshelfManageUiEvent.PersistOrder) },
             onSelectAll = { all -> screenModel.dispatch(BookshelfManageUiEvent.SelectAll(all)) },
             onRevertSelection = { screenModel.dispatch(BookshelfManageUiEvent.RevertSelection) },
             // 批量栏主按钮: 弹分组选择对话框 (移入选中书籍到分组)
@@ -269,7 +280,9 @@ fun BookshelfManageRoute(
                     screenModel = screenModel,
                     scope = scope,
                     labels = labels,
-                    onDeleteSelection = { deleteTarget = DeleteTarget.Selection },
+                    onDeleteSelection = {
+                        deleteTarget = DeleteTarget(screenModel.selection().map { it.copy() }, showCheckbox = true)
+                    },
                     onAddToGroup = {
                         selectingGroupId = 0L
                         groupSelectTarget = GroupSelectTarget.AddSelection
@@ -289,11 +302,10 @@ fun BookshelfManageRoute(
                     sharedToken = sharedToken,
                 )
             },
-            // 单项下载图标: 已全部缓存则跳过, 否则运行中停止/未运行开始 (对照 app 端 toggleDownload)
+            // 单项下载图标: 先处理停止, 再按 total>0 且全部已缓存跳过, 否则开始
             onToggleDownload = { book ->
-                val cs = manageVm.cacheChapters[book.bookUrl]?.size
-                if (cs != book.totalChapterNum) {
-                    toggleDownload(book)
+                toggleDownload(book) { target ->
+                    manageVm.cacheChapterCount(target.bookUrl, target.origin)
                 }
             },
             // 单项下载状态查询
@@ -303,10 +315,12 @@ fun BookshelfManageRoute(
             onOriginText = { book ->
                 if (book.isLocal) labels.localBook else book.originName
             },
-            // 缓存进度文案: 读 VM.cacheChapters (对照 app 端 cacheInfo)
+            // 缓存进度文案: 读 VM.cacheChapterCount (对照 app 端 cacheInfo)
             onCacheInfo = { book -> cacheInfo(book, manageVm, labels) },
             // 单项删除: 弹确认对话框
-            onDeleteBook = { book -> deleteTarget = DeleteTarget.Single(book) },
+            onDeleteBook = { book ->
+                deleteTarget = DeleteTarget(listOf(book.copy()), book.canDeleteLocalSourceFile())
+            },
             // 单项改分组: 弹分组选择对话框
             onEditGroup = { book ->
                 selectingGroupId = book.group
@@ -314,7 +328,7 @@ fun BookshelfManageRoute(
             },
             // 顶栏下载后续/停止
             onDownloadAfter = {
-                downloadAfter(screenModel) { book -> manageVm.cacheChapters[book.bookUrl]?.size }
+                downloadAfter(screenModel) { book -> manageVm.cacheChapterCount(book.bookUrl, book.origin) }
             },
             // 顶栏全部下载/停止
             onDownloadAll = { downloadAll(screenModel) },
@@ -326,9 +340,18 @@ fun BookshelfManageRoute(
             // 平台专属文件 I/O (对照 exportAllUseBookSource)
             onExportAllUseBookSource = { platform.exportAllUseBookSource() },
             // 导出开关切换 (对照 toggleEnableReplace / toggleCustomExport / toggleExportWebDav)
-            onToggleEnableReplace = { platform.toggleExportUseReplace() },
-            onToggleCustomExport = { platform.toggleCustomExport() },
-            onToggleExportWebDav = { platform.toggleExportWebDav() },
+            onToggleEnableReplace = {
+                platform.toggleExportUseReplace()
+                exportUseReplace = platform.exportUseReplace()
+            },
+            onToggleCustomExport = {
+                platform.toggleCustomExport()
+                enableCustomExport = platform.enableCustomExport()
+            },
+            onToggleExportWebDav = {
+                platform.toggleExportWebDav()
+                exportToWebDav = platform.exportToWebDav()
+            },
             // 平台专属导出配置弹窗 (对照 showExportConfig)
             onShowExportConfig = { platform.showExportConfig() },
             // 日志对话框
@@ -351,7 +374,7 @@ fun BookshelfManageRoute(
         // 与长按拖拽排序按起手位置区分, 二者互不抢占
         listModifier = Modifier.dragSelectable(
             listState = listState,
-            autoScrollScope = scope,
+            autoScrollScope = rememberCoroutineScope(),
             isSelected = { index ->
                 uiState.books.getOrNull(index)?.let { checkedMap[it.bookUrl] == true } ?: false
             },
@@ -430,13 +453,15 @@ fun BookshelfManageRoute(
 
     // 删除确认对话框 (单项/批量)
     deleteTarget?.let { target ->
+        // 单项: 只有能删本地源文件的书显示勾选 (远端引用书无本机源文件, 媒体/漫画目录书
+        // 绝不删目录); 批量恒显示 (原版语义), 媒体目录书在删除执行时逐本过滤, 不改显示口径
         DeleteConfirmDialog(
             showCheckbox = target.showCheckbox,
             initialDeleteOriginal = platform.getDeleteBookOriginal(),
             onConfirm = { deleteOriginal ->
                 // 对照 app alertDelSelection / deleteBook: 持久化 deleteBookOriginal 偏好
                 platform.setDeleteBookOriginal(deleteOriginal)
-                handleDelete(target, deleteOriginal, manageVm, screenModel)
+                manageVm.deleteBook(target.books, deleteOriginal)
                 deleteTarget = null
             },
             onDismiss = { deleteTarget = null },
@@ -482,65 +507,73 @@ fun BookshelfManageRoute(
 
 // ---- 平台专属操作辅助函数 ----
 
-/** 单项下载图标点击: 运行中则移除下载任务, 否则开始下载 (对照 app 端 toggleDownload) */
-private fun toggleDownload(book: Book) {
+/** 单项下载图标点击: 运行中先停止, 否则仅在非全缓存时开始下载 (对照 app 端 toggleDownload) */
+private fun toggleDownload(
+    book: Book,
+    cacheChapterCount: (Book) -> Int?,
+) {
     val model = CacheBookShared.cacheBookMap[book.bookUrl]
     if (model != null && !model.isStop()) {
         ServiceLaunchers.get().removeCacheBookService(book.bookUrl)
-    } else {
-        ServiceLaunchers.get().startCacheBookService(book.bookUrl, 0, book.lastChapterIndex)
+        return
     }
+    val count = cacheChapterCount(book)
+    if (book.totalChapterNum > 0 && count == book.totalChapterNum) return
+    ServiceLaunchers.get().startCacheBookService(book.bookUrl, 0, book.lastChapterIndex, book.origin)
 }
 
-/** 下载后续: 未运行则从当前进度起下载选中书籍 (跳过已全缓存), 运行中则停止 (对照 app 端 downloadAfter) */
+/** 下载后续: 运行中先停止; 否则从当前进度下载未全缓存选中书籍 (对照 app 端 downloadAfter) */
 private fun downloadAfter(
     screenModel: BookshelfManageScreenModel,
     cacheChapterCount: (Book) -> Int?,
 ) {
+    if (CacheBookShared.isRun) {
+        ServiceLaunchers.get().stopCacheBookService()
+        return
+    }
     val selection = screenModel.selection()
     if (selection.isEmpty()) return
-    if (!CacheBookShared.isRun) {
-        selection.forEach { book ->
-            val cs = cacheChapterCount(book)
-            if (cs != book.totalChapterNum) {
-                ServiceLaunchers.get()
-                    .startCacheBookService(
-                        book.bookUrl,
-                        book.durChapterIndex,
-                        book.lastChapterIndex
-                    )
-            }
+    // 本地书内容即源文件, 不进入缓存下载 (与单项图标隐藏同一资格)
+    selection.filterNot { it.isLocal }.forEach { book ->
+        val count = cacheChapterCount(book)
+        val fullyCached = book.totalChapterNum > 0 && count == book.totalChapterNum
+        if (!fullyCached) {
+            ServiceLaunchers.get()
+                .startCacheBookService(
+                    book.bookUrl,
+                    book.durChapterIndex,
+                    book.lastChapterIndex,
+                    book.origin,
+                )
         }
-    } else {
-        ServiceLaunchers.get().stopCacheBookService()
     }
 }
 
-/** 全部下载: 未运行则从头下载选中书籍, 运行中则停止 (对照 app 端 downloadAll) */
+/** 全部下载: 运行中先停止, 否则从头下载选中书籍 (对照 app 端 downloadAll) */
 private fun downloadAll(screenModel: BookshelfManageScreenModel) {
+    if (CacheBookShared.isRun) {
+        ServiceLaunchers.get().stopCacheBookService()
+        return
+    }
     val selection = screenModel.selection()
     if (selection.isEmpty()) return
-    if (!CacheBookShared.isRun) {
-        selection.forEach { book ->
-            ServiceLaunchers.get().startCacheBookService(book.bookUrl, 0, book.lastChapterIndex)
-        }
-    } else {
-        ServiceLaunchers.get().stopCacheBookService()
+    selection.filterNot { it.isLocal }.forEach { book ->
+        ServiceLaunchers.get().startCacheBookService(book.bookUrl, 0, book.lastChapterIndex, book.origin)
     }
 }
 
-/** 缓存进度文案: 读 VM.cacheChapters (对照 app 端 cacheInfo) */
+/** 缓存进度文案: 读 VM.cacheChapterCount (对照 app 端 cacheInfo) */
 private fun cacheInfo(
     book: Book,
     vm: BookshelfManageViewModelShared,
     labels: ManageLabels,
 ): String? {
     if (book.isLocal) return null
-    val cs = vm.cacheChapters[book.bookUrl]
-    return if (cs == null) {
+    val count = vm.cacheChapterCount(book.bookUrl, book.origin)
+    return if (count == null) {
         labels.loading
     } else {
-        labels.downloadCount.format(cs.size, book.totalChapterNum)
+        labels.downloadCount.format(count, book.totalChapterNum)
     }
 }
 
@@ -562,6 +595,8 @@ private data class ManageLabels(
     val downloadCount: String,
     val clearCacheSuccess: String,
     val localBook: String,
+    val selectionToTop: String,
+    val selectionUnpin: String,
 )
 
 @Composable
@@ -579,6 +614,8 @@ private fun rememberManageLabels(): ManageLabels = ManageLabels(
     downloadCount = stringResource(Res.string.download_count),
     clearCacheSuccess = stringResource(Res.string.clear_cache_success),
     localBook = stringResource(Res.string.local_book),
+    selectionToTop = stringResource(Res.string.selection_to_top),
+    selectionUnpin = stringResource(Res.string.selection_unpin),
 )
 
 /** 批量栏溢出菜单项 (对照 app 端 selectActions) */
@@ -596,6 +633,12 @@ private fun buildSelectActions(
         // 导出全部: 委托平台, 传入选中书籍 (对照 exportAll)
         SelectAction(labels.exportAll) {
             platform.exportAllBooks(screenModel.selection())
+        },
+        SelectAction(labels.selectionToTop) {
+            upPinned(screenModel, scope, true)
+        },
+        SelectAction(labels.selectionUnpin) {
+            upPinned(screenModel, scope, false)
         },
         SelectAction(labels.allowUpdate) {
             upCanUpdate(screenModel, scope, true)
@@ -617,6 +660,21 @@ private fun buildSelectActions(
             screenModel.dispatch(BookshelfManageUiEvent.CheckSelectedInterval)
         },
     )
+}
+
+/** 批量更新选中书籍的置顶标记, 数据变更由 Room flow 刷新列表 */
+private fun upPinned(
+    screenModel: BookshelfManageScreenModel,
+    scope: kotlinx.coroutines.CoroutineScope,
+    pinned: Boolean,
+) {
+    val urls = screenModel.selection().map { it.bookUrl }
+    if (urls.isEmpty()) return
+    scope.launch(IoDispatcher) {
+        AppDbProviders.get().runInTransactionSuspending {
+            urls.forEach { AppDbProviders.get().bookDao.upPinned(it, pinned) }
+        }
+    }
 }
 
 /** 批量更新选中书籍的 canUpdate 标记 (对照 app 端 upCanUpdate) */
@@ -693,21 +751,6 @@ private fun handleGroupSelect(
     }
 }
 
-/** 处理删除确认 (对照 app 端 deleteBook / alertDelSelection) */
-private fun handleDelete(
-    target: DeleteTarget,
-    deleteOriginal: Boolean,
-    manageVm: BookshelfManageViewModelShared,
-    screenModel: BookshelfManageScreenModel,
-) {
-    val books = when (target) {
-        is DeleteTarget.Single -> listOf(target.book)
-        DeleteTarget.Selection -> screenModel.selection()
-    }
-    if (books.isEmpty()) return
-    manageVm.deleteBook(books, deleteOriginal)
-}
-
 // ---- 对话框状态类型 ----
 
 /** 分组选择对话框模式 (对照 app 端 selectGroup requestCode 区分) */
@@ -722,15 +765,5 @@ private sealed class GroupSelectTarget {
     data class EditSingle(val book: Book) : GroupSelectTarget()
 }
 
-/** 删除确认对话框目标 */
-private sealed class DeleteTarget {
-    data class Single(val book: Book) : DeleteTarget()
-    object Selection : DeleteTarget()
-
-    // 对照 app: 单项删除仅本地书显示复选框, 批量删除始终显示
-    val showCheckbox: Boolean
-        get() = when (this) {
-            is Single -> book.isLocal
-            Selection -> true
-        }
-}
+/** 打开确认框时固定书籍和来源，避免列表刷新替换待删除的记录。 */
+private data class DeleteTarget(val books: List<Book>, val showCheckbox: Boolean)

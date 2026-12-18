@@ -7,6 +7,7 @@ import io.legado.app.help.writeBytesAtomically
 import io.legado.app.utils.File
 import io.legado.app.utils.InputStream
 import io.legado.app.utils.toInputStream
+import io.legado.app.utils.ignoreError
 import kotlin.concurrent.Volatile
 import kotlin.math.ceil
 import kotlinx.atomicfu.locks.SynchronizedObject
@@ -102,16 +103,17 @@ class PdfBookFile(internal var book: Book) {
 
     /** 关闭pdf文件 */
     fun closePdf() {
-        runCatching { port.closeDocument() }
+        ignoreError { port.closeDocument() }
         open = false
     }
 
     internal fun getContent(chapter: BookChapter): String? {
         if (!ensureOpen()) return null
         val count = port.pageCount()
+        val segment = chapter.url.removePrefix("pdf_").toInt()
         return buildString {
-            val start = chapter.index * PdfFileShared.PAGE_SIZE
-            val end = ((chapter.index + 1) * PdfFileShared.PAGE_SIZE).coerceAtMost(count)
+            val start = segment * PdfFileShared.PAGE_SIZE
+            val end = ((segment + 1) * PdfFileShared.PAGE_SIZE).coerceAtMost(count)
             (start until end).forEach {
                 append("<img src=").append('"').append(it).append('"').append(" >")
                     .append('\n')

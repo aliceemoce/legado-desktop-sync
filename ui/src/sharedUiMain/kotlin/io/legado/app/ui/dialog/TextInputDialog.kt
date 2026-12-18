@@ -9,14 +9,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import io.legado.app.ui.compose.component.AlertButton
 import io.legado.app.ui.compose.component.AppAlertDialog
-import io.legado.app.ui.compose.component.AppUnderlineTextField
+import io.legado.app.ui.compose.component.AppTextField
 import legado.ui.generated.resources.Res
 import legado.ui.generated.resources.cancel
 import legado.ui.generated.resources.ok
 import org.jetbrains.compose.resources.stringResource
 
 /**
- * 通用文本输入对话框 (sharedUiMain, 供 Android/Desktop/iOS 复用)。
+ * 通用单输入对话框，显示时聚焦输入框，供 Android/Desktop/iOS/鸿蒙复用。
  *
  * 对照 app 端 alert DSL 的 editTextView + okButton + cancelButton 模式
  * (如 alertLocalPassword / showUserAgentDialog / importBookshelfAlert), 抽出共享 Compose 版本。
@@ -55,11 +55,12 @@ fun TextInputDialog(
     ) {
         // 外围间距由 AppTextField 组件统一 (左右下各 4dp), 调用点不再叠加
         // 多行 (singleLine 默认 false), 对齐原版 DialogEditTextBinding 的 AutoCompleteTextView
-        AppUnderlineTextField(
+        AppTextField(
             value = text,
             onValueChange = { text = it },
             label = hint,
             modifier = Modifier.fillMaxWidth(),
+            autoFocus = true,
         )
     }
 }

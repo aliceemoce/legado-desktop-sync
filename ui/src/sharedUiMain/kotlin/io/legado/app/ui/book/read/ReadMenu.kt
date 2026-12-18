@@ -186,15 +186,14 @@ class TopMenuState {
 /**
  * ReadMenu 状态接口：暴露 shared Composable 所需的状态属性 + 动作回调。
  *
- * app 端 [ReadMenu] 类实现此接口，保留 Android 专属逻辑（lifecycleScope / alert /
- * Intent / AppConfig / ReadBookConfig / ThemeConfig / ReadBook / AppWebDav 等深度依赖）。
- * shared 端 [ReadMenuOverlay] 等 Composable 仅依赖本接口，达成 KMP 解耦。
+ * 四端共用实现是 [BaseReadMenuState]（Android/桌面/iOS/鸿蒙的菜单状态均继承它），
+ * 平台专属逻辑由各端子类覆盖；shared 端 [ReadMenuOverlay] 等 Composable 仅依赖本接口，达成 KMP 解耦。
  *
  * # 设计说明
  *
- * - 所有 `val` 属性均为只读视图（app 端用 `mutableStateOf` + `private set` 实现）
- * - `fun` 为动作回调，由 app 端 [ReadMenu] 内部桥接到 [ReadBookActivity]（如
- *   `clickSearch()` → `runMenuOut { callBack.openSearchActivity(null) }`）
+ * - 接口以只读 `val` 暴露状态，[BaseReadMenuState] 用 `mutableStateOf` / `MutableTransitionState` 等持有可变状态，
+ *   写入口由 `protected set` 或方法约束
+ * - `fun` 为动作回调，由 [BaseReadMenuState] 统一实现，平台差异由子类覆盖对应方法
  * - `openBookInfoActivity` / `supportFinishAfterTransition` / `onTopMenuAction` 三个
  *   方法原本是 Composable 直接访问 `state.activity.xxx`，下沉后改为接口方法桥接
  */
@@ -215,9 +214,6 @@ interface ReadMenuState {
     val immersive: Boolean
     val bgColor: Int
     val textColor: Int
-
-    /** 是否设置了背景图（原 ThemeConfig.curBgImagePath 非空），背景图时顶栏透明 */
-    val hasBgImage: Boolean
 
     // ---- 顶栏 ----
     val title: String?
@@ -256,7 +252,6 @@ interface ReadMenuState {
     fun onTopMenuAction(action: ReadMenuAction)
 
     // ---- 底栏动作回调 ----
-    fun onSeekDragStart()
     fun onSeekStop(progress: Int)
     fun clickSearch()
     fun clickAutoPage()
@@ -275,28 +270,20 @@ interface ReadMenuState {
 
     // region ReadBookEvents 订阅回调 (对照 app 端 readMenu.reset/upSeekBar + upMenuView)
 
-    /** 重建菜单/顶栏 (对照 app 端 actionBarChange → `readMenu.reset()`)。待平台 actual 覆盖。 */
-    fun reset() {
-        // 待实现：平台 actual 重建菜单视图
-    }
+    /** 重建菜单/顶栏 (对照 app 端 actionBarChange → `readMenu.reset()`)。 */
+    fun reset()
 
-    /** 更新进度条 (对照 app 端 seekBarChange → `readMenu.upSeekBar()`)。待平台 actual 覆盖。 */
-    fun upSeekBar() {
-        // 待实现：平台 actual 刷新进度条 seekMax/seekValue
-    }
+    /** 更新进度条 (对照 app 端 seekBarChange → `readMenu.upSeekBar()`)。 */
+    fun upSeekBar()
 
-    /** 刷新菜单数据 (对照 app 端 menuRefresh → `upMenuView()`)。待平台 actual 覆盖。 */
-    fun refresh() {
-        // 待实现：平台 actual 刷新顶栏/底栏展示数据
-    }
+    /** 刷新菜单数据 (对照 app 端 menuRefresh → `upMenuView()`)。 */
+    fun refresh()
 
     /**
      * 同步日/夜模式 (对照 app 端 RECREATE → Activity 重启后重读 `AppConfig.isNightTheme`)。
      * 菜单其余状态与主题无关，故 RECREATE 只需本方法，不必整套 [reset]。
      */
-    fun upNightTheme() {
-        // 待实现：平台 actual 重读日/夜模式
-    }
+    fun upNightTheme()
     // endregion
 }
 
@@ -307,7 +294,6 @@ interface ReadMenuState {
 data class ReadMenuPalette(
     val surface: Color,
     val onSurface: Color,
-    val topSurface: Color = surface,
     val secondaryText: Color = onSurface,
 )
 
@@ -316,22 +302,19 @@ fun rememberReadMenuPalette(
     immersive: Boolean,
     bgColor: Int,
     textColor: Int,
-    hasBgImage: Boolean = false,
 ): ReadMenuPalette {
     val eInk = LocalEInk.current
     val colors = AppTheme.colors
-    return remember(eInk, immersive, bgColor, textColor, hasBgImage, colors) {
+    return remember(eInk, immersive, bgColor, textColor, colors) {
         if (eInk) {
             ReadMenuPalette(
                 surface = Color.White,
                 onSurface = Color(0xDE000000),
-                topSurface = Color.White,
                 secondaryText = Color(0x99000000),
             )
         } else {
             val surface = if (immersive) Color(bgColor) else colors.bottomBackground
             val onSurface = if (immersive) Color(textColor) else colors.primaryText
-            val topSurface = if (hasBgImage) Color.Transparent else surface
             val secondaryText = if (immersive) {
                 Color(ColorUtils.withAlpha(ColorUtils.lightenColor(textColor), 0.75f))
             } else {
@@ -340,7 +323,6 @@ fun rememberReadMenuPalette(
             ReadMenuPalette(
                 surface = surface,
                 onSurface = onSurface,
-                topSurface = topSurface,
                 secondaryText = secondaryText,
             )
         }
@@ -351,7 +333,7 @@ fun rememberReadMenuPalette(
  * 阅读菜单状态基类：包含各端通用的状态快照（标题/章节/进度条/顶栏勾选/夜间态）与动作分发
  * （onTopMenuAction 的 20+ 项菜单动作、onSourceAction 的 6 项书源动作、基础跳转导航）。
  *
- * 各平台子类仅需覆盖平台特异性逻辑（如沉浸色计算 menuTheme、自绘背景图判定 hasBgImage、
+ * 各平台子类仅需覆盖平台特异性逻辑（如沉浸色计算 menuTheme、
  * 朗读重定位监听与自动翻页控制器）。
  */
 open class BaseReadMenuState(
@@ -368,7 +350,6 @@ open class BaseReadMenuState(
     override val immersive: Boolean get() = false
     override val bgColor: Int get() = 0
     override val textColor: Int get() = 0
-    override val hasBgImage: Boolean get() = false
 
     override var title: String? by mutableStateOf(null)
         protected set
@@ -552,7 +533,13 @@ open class BaseReadMenuState(
             }
 
             ReadMenuAction.REFRESH_ALL -> screenModel.viewModel.refreshContentAll()
-            ReadMenuAction.DOWNLOAD -> screenModel.postDialogEvent(ReaderDialogEvent.Download)
+            ReadMenuAction.DOWNLOAD -> {
+                if (screenModel.currentBook?.isNotShelf == true) {
+                    Toasters.get().toast("请先把书籍加入书架")
+                } else {
+                    screenModel.postDialogEvent(ReaderDialogEvent.Download)
+                }
+            }
             ReadMenuAction.TOC_REGEX -> navigator.push(AppRoute.TxtTocRule)
             ReadMenuAction.SET_CHARSET -> screenModel.postDialogEvent(ReaderDialogEvent.SetCharset)
             ReadMenuAction.SIMULATED_READING -> {
@@ -572,7 +559,7 @@ open class BaseReadMenuState(
                 upTopMenu()
             }
             ReadMenuAction.IMAGE_STYLE -> screenModel.postDialogEvent(ReaderDialogEvent.ImageStyle)
-            ReadMenuAction.UPDATE_TOC -> screenModel.viewModel.updateToc()
+            ReadMenuAction.UPDATE_TOC -> screenModel.updateToc()
             ReadMenuAction.SYNC_PROGRESS -> screenModel.viewModel.syncProgressManual(
                 uploadSuccessAction = { Toasters.get().toast(syncGetString("upload_book_success")) },
                 syncSuccessAction = { Toasters.get().toast(syncGetString("sync_book_progress_success")) },
@@ -602,8 +589,6 @@ open class BaseReadMenuState(
             else -> Unit
         }
     }
-
-    override fun onSeekDragStart() = Unit
 
     override fun onSeekStop(progress: Int) {
         // page 直接跳页 / chapter 首次拖动弹确认 (确认框由 ReaderRoute 渲染 ChapterJumpConfirm,
@@ -666,11 +651,12 @@ open class BaseReadMenuState(
     }
 
     override fun clickPre() {
-        screenModel.viewModel.moveToPrevChapter()
+        // 切章按钮一律落到章首: 上一章不取上一章末页, 滚动模式偏移也归零
+        screenModel.viewModel.moveToPrevChapter(toLast = false, resetOffset = true)
     }
 
     override fun clickNext() {
-        screenModel.viewModel.moveToNextChapter()
+        screenModel.viewModel.moveToNextChapter(resetOffset = true)
     }
 
     override fun clickCatalog() {
@@ -734,6 +720,7 @@ open class BaseReadMenuState(
         chapterUrlVisible = !chapterUrl.isNullOrEmpty() && book?.isLocal == false
         prevEnabled = screenModel.viewModel.canMoveToPrevChapter()
         nextEnabled = screenModel.viewModel.canMoveToNextChapter()
+        upSeekBar()
     }
 
     override fun refresh() {
@@ -744,8 +731,14 @@ open class BaseReadMenuState(
     }
 
     override fun upSeekBar() {
-        seekMax = (screenModel.viewModel.simulatedChapterSize - 1).coerceAtLeast(0)
-        seekValue = screenModel.viewModel.durChapterIndex.value
+        val viewModel = screenModel.viewModel
+        if (isProgressBarPageBehavior()) {
+            seekMax = (viewModel.curTextChapter.value?.pageSize?.minus(1) ?: -1).coerceAtLeast(0)
+            seekValue = viewModel.durPageIndex.value
+        } else {
+            seekMax = (viewModel.simulatedChapterSize - 1).coerceAtLeast(0)
+            seekValue = viewModel.durChapterIndex.value
+        }
     }
 
     override fun reset() {
@@ -813,16 +806,15 @@ fun ReadMenuOverlay(state: ReadMenuState) {
 @Composable
 private fun ReadMenuTopBar(state: ReadMenuState) {
     val eInk = LocalEInk.current
-    // hasBgImage 四端经 ReadMenuState 桥接同源判定 (shared hasBgImageByPath)。
-    // 窗口背景图语义 (原版顶栏透明) 优先于阅读背景取色, 保护原版行为;
+    // 顶栏取与底栏同一 surface, 不折阅读背景透明度; 纯色阅读背景取到背景色时恒不透明
+    // (解析失败回落主题色, 随主题自身透明度), 正文不透过顶栏显形
     // 配色经 [rememberReadMenuPalette] 成对解析, E-Ink 下成对固定白底与深色前景, 避免白底浅色字。
     val palette = rememberReadMenuPalette(
         immersive = state.immersive,
         bgColor = state.bgColor,
         textColor = state.textColor,
-        hasBgImage = state.hasBgImage,
     )
-    val topBg = palette.topSurface
+    val topBg = palette.surface
     val topText = palette.onSurface
     val chapterText = palette.secondaryText
     Column(
@@ -1275,18 +1267,10 @@ private fun ReadMenuBottom(state: ReadMenuState) {
 @Composable
 private fun ReadSeekBar(state: ReadMenuState, modifier: Modifier = Modifier) {
     // 拖动中位置由滑条自己持有, 抬手才跳转(原 SeekBarChangeListener 语义)
-    var dragging by remember { mutableStateOf(false) }
     AppSlider(
         value = state.seekValue,
         max = state.seekMax,
-        onValueChange = {
-            if (!dragging) {
-                dragging = true
-                state.onSeekDragStart()
-            }
-        },
         onValueChangeFinished = {
-            dragging = false
             state.onSeekStop(it)
         },
         modifier = modifier,
@@ -1307,12 +1291,11 @@ private fun ChapterNavText(
         color = color,
         fontSize = 14.sp,
         modifier = Modifier
-            .padding(horizontal = DesignTokens.spacingMd)
             .clickable(
                 interactionSource = interaction,
                 indication = if (enabled) LocalIndication.current else null,
             ) { if (enabled) onClick() }
-            .padding(vertical = DesignTokens.spacingMd),
+            .padding(DesignTokens.spacingMd),
     )
 }
 

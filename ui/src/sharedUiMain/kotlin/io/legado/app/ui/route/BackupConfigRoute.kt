@@ -91,7 +91,8 @@ import org.jetbrains.compose.resources.stringResource
  * - 备份忽略项: 用 [AppAlertDialog] 多选列表 + [BackupConfigShared] 实现
  *   (对照 app 端 backupIgnore alert multiChoiceItems)
  * - 备份: [BackupShared.backupLocked] + [WaitDialog] (对照 app 端 BackupConfigHost.backup + WaitDialog)
- * - 恢复: [AppWebDavShared.upConfig] + [AppWebDavShared.getBackupNames] + [AppSelectorDialog] +
+ * - 恢复: [AppWebDavShared.checkAuthorization] (只校验, 不建目录) + [AppWebDavShared.getBackupNames]
+ *   + [AppSelectorDialog] +
  *   [AppWebDavShared.restoreWebDav] + [WaitDialog]; WebDav 无备份时弹 [AppAlertDialog] 回退本地
  *   (对照 app 端 BackupConfigHost.restore + viewModel.loadBackupNames + selector + restoreWebDav)
  */
@@ -115,8 +116,22 @@ fun BackupConfigRoute(
     val bookSaveDirPref by rememberPrefState(PreferKey.defaultBookTreeUri) {
         it.getStringOrNull(PreferKey.defaultBookTreeUri)
     }
+    val webDavUrlPref by rememberPrefState(PreferKey.webDavUrl) {
+        it.getStringOrNull(PreferKey.webDavUrl)
+    }
     val webDavAccountPref by rememberPrefState(PreferKey.webDavAccount) {
         it.getStringOrNull(PreferKey.webDavAccount)
+    }
+    val webDavDirPref by rememberPrefState(PreferKey.webDavDir) {
+        it.getStringOrNull(PreferKey.webDavDir)
+    }
+    val webDavDeviceNamePref by rememberPrefState(PreferKey.webDavDeviceName) {
+        it.getStringOrNull(PreferKey.webDavDeviceName)
+    }
+    // 密码摘要跟随偏好: 认证失败时底层会清空已存密码, 摘要若只在进页时算一次,
+    // 会继续显示旧星号, 让用户误以为密码还在
+    val webDavPasswordPref by rememberPrefState(PreferKey.webDavPassword) {
+        it.getStringOrNull(PreferKey.webDavPassword)
     }
     // 顶栏标题 (对照 app 端 R.string.backup_restore)
     val titleStr = stringResource(Res.string.backup_restore)
@@ -235,10 +250,11 @@ fun BackupConfigRoute(
                     waitDialogMessage = loadingStr
                     try {
                         withContext(IoDispatcher) {
-                            runCatching { AppWebDavShared.upConfig() }
+                            // 恢复是只读入口: 只校验认证拿到可用凭据, 不建目录
+                            runCatching { AppWebDavShared.checkAuthorization() }
                                 .onFailure {
                                     AppLog.put(
-                                        "BackupConfigRoute onRestore upConfig 失败\n${it.message}",
+                                        "BackupConfigRoute onRestore 认证校验失败\n${it.message}",
                                         it
                                     )
                                 }
@@ -286,7 +302,6 @@ fun BackupConfigRoute(
     }
     val state by screenModel.state.collectAsState()
 
-    // 对照 app 端 init: 初始化 6 个动态 summary
     LaunchedEffect(Unit) {
         // 对照原版 onViewCreated: 首次进入弹 webDavHelp (LocalConfig.backupHelpVersionIsLast)
         // 版本标记存 "local" prefs (LocalConfigStore), 与 app 端 LocalConfig 同存储, 老用户升级不重复弹
@@ -300,38 +315,42 @@ fun BackupConfigRoute(
             putInt = local::putInt,
         )
         if (!isLastHelp) showHelpDialog = true
-        if (state.webDavUrlSummary.isEmpty()) {
-            screenModel.dispatch(
-                BackupConfigUiEvent.UpdateWebDavUrlSummary(
-                    appConfig.webDavUrl.ifBlank { webDavUrlSStr }
-                )
+    }
+
+    // 地址/账号/子目录/设备名摘要随偏好刷新 (对照原版 onSharedPreferenceChanged 即时刷 summary):
+    // keyed effect 首跑即初始化, 此后偏好变更(含本页对话框确认)自动重算
+    LaunchedEffect(webDavUrlPref) {
+        screenModel.dispatch(
+            BackupConfigUiEvent.UpdateWebDavUrlSummary(
+                appConfig.webDavUrl.ifBlank { webDavUrlSStr }
             )
-        }
-        if (state.webDavAccountSummary.isEmpty()) {
-            screenModel.dispatch(
-                BackupConfigUiEvent.UpdateWebDavAccountSummary(
-                    appConfig.webDavAccount.ifBlank { webDavAccountSStr }
-                )
+        )
+    }
+    LaunchedEffect(webDavAccountPref) {
+        screenModel.dispatch(
+            BackupConfigUiEvent.UpdateWebDavAccountSummary(
+                appConfig.webDavAccount.ifBlank { webDavAccountSStr }
             )
-        }
-        if (state.webDavPasswordSummary.isEmpty()) {
-            val pw = appConfig.webDavPassword
-            screenModel.dispatch(
-                BackupConfigUiEvent.UpdateWebDavPasswordSummary(
-                    if (pw.isEmpty()) webDavPwSStr else "*".repeat(pw.length)
-                )
+        )
+    }
+    LaunchedEffect(webDavDirPref) {
+        screenModel.dispatch(
+            BackupConfigUiEvent.UpdateWebDavDirSummary(appConfig.webDavDir)
+        )
+    }
+    LaunchedEffect(webDavDeviceNamePref) {
+        screenModel.dispatch(
+            BackupConfigUiEvent.UpdateWebDavDeviceNameSummary(appConfig.webDavDeviceName)
+        )
+    }
+    // 密码摘要随密码偏好刷新: 认证失败会把已存密码清掉, 不重算会继续显示旧星号
+    LaunchedEffect(webDavPasswordPref) {
+        val pw = webDavPasswordPref.orEmpty()
+        screenModel.dispatch(
+            BackupConfigUiEvent.UpdateWebDavPasswordSummary(
+                if (pw.isEmpty()) webDavPwSStr else "*".repeat(pw.length)
             )
-        }
-        if (state.webDavDirSummary.isEmpty()) {
-            screenModel.dispatch(
-                BackupConfigUiEvent.UpdateWebDavDirSummary(appConfig.webDavDir)
-            )
-        }
-        if (state.webDavDeviceNameSummary.isEmpty()) {
-            screenModel.dispatch(
-                BackupConfigUiEvent.UpdateWebDavDeviceNameSummary(appConfig.webDavDeviceName)
-            )
-        }
+        )
     }
 
     Column(Modifier.fillMaxSize()) {
@@ -365,6 +384,9 @@ fun BackupConfigRoute(
             onWebDavRestore = { screenModel.dispatch(BackupConfigUiEvent.Restore) },
             onWebDavRestoreLong = { screenModel.dispatch(BackupConfigUiEvent.RestoreFromLocal) },
             onRestoreIgnore = { screenModel.dispatch(BackupConfigUiEvent.RestoreIgnore) },
+            onWebDavConfigChanged = {
+                screenModel.dispatch(BackupConfigUiEvent.WebDavConfigChanged)
+            },
         )
     }
 

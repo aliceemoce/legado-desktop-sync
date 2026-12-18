@@ -43,6 +43,7 @@ import io.legado.app.ui.root.WindowController
 import io.legado.app.ui.root.SavedRef
 import io.legado.app.utils.IosSecurityScopedStorage
 import io.legado.app.utils.canonicalizeUri
+import io.legado.app.utils.ignoreError
 import kotlin.concurrent.Volatile
 import kotlinx.coroutines.runBlocking
 import platform.AVFoundation.AVAuthorizationStatusAuthorized
@@ -123,7 +124,7 @@ object IosPlatformServices : PlatformServices {
 
 private object IosFilePickerService : FilePickerService {
 
-    // suspend 选择器转同步 (模式同 KmpHttpTypes.ios.kt 的 KmpCall.execute):
+    // suspend 选择器转同步 (模式同 KmpHttpTypes.native.kt 的 KmpCall.execute):
     // 调用方均在 withContext(IoDispatcher) 内调用, 主线程调用会 deadlock
     override suspend fun pickFile(filter: FileFilter): String? =
         pickDocuments(filter.toUtis())?.firstOrNull()?.path
@@ -131,15 +132,44 @@ private object IosFilePickerService : FilePickerService {
     /**
      * 多选文件 (书籍/字体导入)。
      *
-     * 面板用 Import 模式: 系统把选中文件复制进沙盒临时目录后回传路径, 不需要目录授权 ——
-     * 书放在提供方根目录 (选不到目录) 或云盘这类位置也能导。
+     * 默认复制到沙盒临时目录, 与字体导入以及仍需临时件的调用兼容。
      */
     override suspend fun pickFiles(filter: FileFilter): List<PickedFile> =
-        pickDocuments(filter.toUtis(), allowsMultiple = true)
+        pickDocuments(filter.toUtis(), allowsMultiple = true, asCopy = true)
             ?.mapNotNull { url ->
                 url.path?.let { path -> PickedFile(path, path.substringAfterLast('/')) }
             }
             ?: emptyList()
+
+    /**
+     * 多选并为 [accessUsage] 登记持久 bookmark: 返回原文件路径, 不生成系统临时副本。
+     */
+    override suspend fun pickFiles(
+        filter: FileFilter,
+        accessUsage: DirUsage,
+    ): List<PickedFile> = pickDocuments(
+        filter.toUtis(),
+        allowsMultiple = true,
+        asCopy = false,
+    )?.mapNotNull { url ->
+        val path = url.path ?: return@mapNotNull null
+        val name = url.lastPathComponent ?: path.substringAfterLast('/')
+        val extension = name.substringAfterLast('.', "")
+        val needsPersistentAccess = filter.extensions.isEmpty() ||
+            filter.extensions.any { it.equals(extension, ignoreCase = true) }
+        // 不支持项仍回传名称供导入页提示, 但不为不会读取的文件保留持久授权。
+        val pickedPath = if (needsPersistentAccess) {
+            IosSecurityScopedStorage.ingestExternalFile(url, accessUsage)
+        } else {
+            path
+        }
+        if (pickedPath == null) {
+            Toasters.get().toast("无法获得文件访问权限: $name")
+            null
+        } else {
+            PickedFile(pickedPath, name)
+        }
+    } ?: emptyList()
 
     /**
      * iOS 没有"先选路径后写入"的系统面板: 先把内容写进沙盒临时件, 再弹系统"文件"面板让用户挑
@@ -286,7 +316,7 @@ private object IosPermissionService : PermissionService {
     }
 
     private fun refreshNotificationStatus() {
-        runCatching {
+        ignoreError {
             UNUserNotificationCenter.currentNotificationCenter()
                 .getNotificationSettingsWithCompletionHandler { settings ->
                     val status = settings?.authorizationStatus
@@ -360,7 +390,7 @@ private object IosWindowController : WindowController {
             OrientationPolicy.Sensor -> appSupportedOrientationMask()
             OrientationPolicy.ReversePortrait -> UIInterfaceOrientationMaskPortraitUpsideDown
         }
-        requestSceneOrientation(mask, "阅读页方向")
+        requestSceneOrientation(mask, "窗口方向")
     }
 
     override fun setSystemBars(policy: SystemBarsPolicy) {

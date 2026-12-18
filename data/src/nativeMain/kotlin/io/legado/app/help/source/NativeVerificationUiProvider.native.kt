@@ -11,6 +11,7 @@ import io.legado.app.ui.root.AppNavigatorProviders
 import io.legado.app.ui.root.AppOverlay
 import io.legado.app.ui.root.AppRoute
 import io.legado.app.utils.FlowBus
+import io.legado.app.utils.ignoreError
 import kotlin.experimental.ExperimentalNativeApi
 import kotlin.native.OsFamily
 import kotlin.native.Platform
@@ -55,13 +56,13 @@ object NativeVerificationUiProvider : VerificationUiProvider {
         // 无法完成, 明确报错避免等待线程挂起; TODO(ohos): 桥接完成移除本分支
         if (saveResult == true && Platform.osFamily != OsFamily.IOS) {
             val msg = "该平台暂不支持此验证方式(需内置浏览器回传网页源码): $title"
-            runCatching { Toasters.get().toastLong(msg) }
+            ignoreError { Toasters.get().toastLong(msg) }
             throw NoStackTraceException(msg)
         }
-        // getOrNull: 验证码请求由书源 JS 发起, 校验源/缓存下载等后台链上没有 UI 宿主
-        val navigator = AppNavigatorProviders.getOrNull() ?: return
-        // 半屏与全屏共用同一个参数包 (与 app 端 VerificationUiProviderImpl 完全同构):
-        // 两形态跑的是同一段实现 (WebViewScreen), 书源 headerMap 预取、跳转拦截、验证回传同源。
+        // 源参数先快照成 spec, 导航动作经 dispatch 在宿主主线程执行, 无宿主静默丢弃。
+        // 半屏与全屏共用同一个参数包 (与 app 端 VerificationUiProviderImpl
+        // 完全同构): 两形态跑的是同一段实现 (WebViewScreen), 书源 headerMap 预取、跳转拦截、
+        // 验证回传同源。
         val spec = AppRoute.WebView(
             url = url,
             title = title,
@@ -76,13 +77,13 @@ object NativeVerificationUiProvider : VerificationUiProvider {
             // VerificationUiProviderImpl 一致): 复用 shared "web_view" Sheet, 由
             // SheetOverlayContent 承载平台 WebView slot (iOS 为 WKWebView, MainViewController
             // 注入, didFinish 同步 cookie), 不再推整页路由。
-            navigator.showOverlay(
-                AppOverlay.Sheet(key = "web_view", payload = url, webView = spec)
-            )
+            AppNavigatorProviders.dispatch {
+                showOverlay(AppOverlay.Sheet(key = "web_view", payload = url, webView = spec))
+            }
         } else {
             // 对齐 app 端 VerificationUiProviderImpl: 推 AppRoute.WebView 打开内置浏览器
             // (原版 startBrowser 无论 saveResult 都启动内置 WebViewActivity)
-            navigator.push(spec)
+            AppNavigatorProviders.dispatch { push(spec) }
         }
     }
 }

@@ -39,10 +39,15 @@ class NativeServiceLauncher(
     private val scope: CoroutineScope,
 ) : ServiceLauncher {
 
-    override fun startCacheBookService(bookUrl: String, start: Int, end: Int) {
+    override fun startCacheBookService(
+        bookUrl: String,
+        start: Int,
+        end: Int,
+        expectedOrigin: String,
+    ) {
         scope.launch {
             // 入队结果由 iOS 后台续跑消费 (见 [enqueueCacheBook]), 本方法不使用
-            enqueueCacheBook(bookUrl, start, end)
+            enqueueCacheBook(bookUrl, start, end, expectedOrigin)
             // 取不到书 (不在书架/已删/无书源) 时池为空, 本行让 job 立即结束: 与原版
             // addDownloadData 的 onFinally 无条件 download() (内部 startProcessJob 返回后 stopSelf)
             // 一致 —— "服务起来了但没有可入队的书" 同样以调度 job 结束收尾, 不留悬空会话
@@ -88,7 +93,7 @@ class NativeServiceLauncher(
  *
  * # 背景
  * 原为 stub (println), 仅打日志不触达用户。iOS 端已注册 [io.legado.app.help.notification.IosNotificationProgress]
- * (UNUserNotificationCenter) 与 [io.legado.app.help.toast.IosToaster] (UIAlertController);
+ * (UNUserNotificationCenter) 与 [io.legado.app.help.toast.IosToaster] (窗口内 Compose 浮层);
  * 鸿蒙端 KP7+ 已注册 [io.legado.app.help.notification.OhosNotificationProgress] (notificationManager)
  * 与 [io.legado.app.help.toast.OhosToaster] (promptAction.showToast) 真实实现,
  * 经 napi 桥接 ArkTS 系统能力。
@@ -222,5 +227,9 @@ fun registerOhosServiceLauncher(scope: CoroutineScope = CoroutineScope(Superviso
  * @param end <0 表示下载到最后一章
  * @return false = 这个 bookUrl 已取不到书 (不在书架 / 已删) 或目录保障失败
  */
-internal suspend fun enqueueCacheBook(bookUrl: String, start: Int, end: Int): Boolean =
-    CacheBookShared.enqueueDownload(bookUrl, start, end)
+internal suspend fun enqueueCacheBook(
+    bookUrl: String,
+    start: Int,
+    end: Int,
+    expectedOrigin: String,
+): Boolean = CacheBookShared.enqueueDownload(bookUrl, start, end, expectedOrigin)

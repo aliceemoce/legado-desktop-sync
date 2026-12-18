@@ -1,6 +1,7 @@
 package io.legado.app.ui
 
 import io.legado.app.ui.video.VideoDirect
+import io.legado.app.ui.audio.AudioDirect
 import io.legado.app.constant.AppLog
 import kotlin.concurrent.Volatile
 import kotlinx.atomicfu.locks.SynchronizedObject
@@ -28,6 +29,7 @@ import io.legado.app.help.file.OhosDirAuthorizations
 import io.legado.app.help.file.OhosFilePickerException
 import io.legado.app.help.file.copyDocumentTo
 import io.legado.app.help.file.releasePickedDir
+import io.legado.app.help.media.OhosMediaNotificationController
 import io.legado.app.help.copyToClipboard as copyTextToClipboard
 import io.legado.app.help.readFromClipboard
 import io.legado.app.help.openURL
@@ -57,7 +59,6 @@ import io.legado.app.ui.compose.platform.syncGetString
 import io.legado.app.ui.root.AppNavigatorProviders
 import io.legado.app.ui.root.AppOverlay
 import io.legado.app.ui.root.BookRef
-import io.legado.app.ui.root.ImportConfirmAction
 import io.legado.app.ui.root.ImportStageHost
 import io.legado.app.ui.root.confirmUnknownFile
 import io.legado.app.ui.root.PickedFile
@@ -71,6 +72,7 @@ import io.legado.app.ui.widget.dialog.WaitDialogHandle
 import io.legado.app.utils.File
 import io.legado.app.utils.KS_JSON
 import io.legado.app.utils.ScreenInfoProviders
+import io.legado.app.utils.ignoreError
 import io.legado.app.utils.systemCurrentTimeMillis
 import io.legado.app.utils.toExportJsonText
 import io.legado.app.web.WebServerManager
@@ -124,6 +126,19 @@ object OhosPlatformCapabilities : NativePlatformCapabilities {
     }
 
     override val capabilityScope: CoroutineScope get() = scope
+
+    // 鸿蒙跨应用歌词只走系统 AVSession 歌词组件 (API 23+), 不支持 SYSTEM_FLOAT_WINDOW/
+    // PiP 替代; 是否可用由 ArkTS isDesktopLyricSupported 查询回投, 未确认前入口隐藏。
+    override val audioLyricOverlaySupported: Boolean
+        get() = OhosMediaNotificationController.desktopLyricSupported
+    override val audioLyricOverlaySupportFlow: StateFlow<Boolean>
+        get() = OhosMediaNotificationController.desktopLyricSupportFlow
+    override fun hasAudioLyricOverlayPermission(): Boolean = true
+
+    // 组件窗口和样式都由系统绘制, 应用只能选择 LRC 文本内容
+    override val audioLyricOverlayWidthSupported: Boolean get() = false
+    override val audioLyricOverlayVisualStyleSupported: Boolean get() = false
+    override val audioLyricOverlayStyleInAppMenu: Boolean get() = true
 
     /**
      * 保存日志到书籍保存位置 (对照原版 `AboutFragment.saveLog` 的三段式: 未设置则提示中止、
@@ -226,6 +241,13 @@ object OhosPlatformCapabilities : NativePlatformCapabilities {
     /** 引擎保存后重载正在播放的朗读 (与 iOS 同语义, 对照 ReadAloudConfigDialog 保存后的重建)。 */
     override fun onHttpTtsEdited(engine: HttpTTS) {
         if (OhosReadAloudHost.isRun && defaultTtsEngineConfig() == engine.id.toString()) {
+            // 正在播放则重载；暂停时记录重建位置，继续朗读才启用新配置。
+            OhosReadAloudHost.play(play = !OhosReadAloudHost.isPause)
+        }
+    }
+
+    override fun onTtsEngineChanged() {
+        if (OhosReadAloudHost.isRun) {
             // 正在播放则重载；暂停时记录重建位置，继续朗读才启用新配置。
             OhosReadAloudHost.play(play = !OhosReadAloudHost.isPause)
         }
@@ -357,54 +379,6 @@ object OhosPlatformCapabilities : NativePlatformCapabilities {
     override suspend fun openLocalFileWithSystem(path: String) {
         withContext(Dispatchers.Main) {
             services.sharing.shareFile(path, "application/octet-stream")
-        }
-    }
-
-    // 对照 RemoteBookActivity.startRead 的 archive 分支 + Android startReadRemoteArchive:
-    // 在有效书籍保存目录里找已下载的压缩包 (目录与 NativeFileBookAccessor 同源),
-    // 找到就交文件关联分发链 (与 NativeImportBook.openReader 同口径走直接导入),
-    // 没找到就弹确认框由调用方重新下载后重试。
-    override fun startReadRemoteArchive(
-        fileName: String,
-        scope: CoroutineScope,
-        stages: ImportStageHost,
-        onNeedDownload: () -> Unit,
-    ) {
-        // 请求作用域持有本次阅读: 页面/调用方真退即停止分发
-        scope.launch {
-            // 与 NativeFileBookAccessor 的有效书籍保存目录同源 (用户在"书籍保存位置"选定);
-            // 选定目录在沙盒外, 存在性检查与整段分发都先激活既有目录授权
-            withContext(IoDispatcher) {
-                val dir = effectiveBookSaveDir()
-                if (dir != null) {
-                    val path = "$dir/$fileName"
-                    // 一次授权取值: 存在性检查与后续分发用同一个规范化路径 (不重复激活)
-                    val authorizedPath = runCatching {
-                        withLocalDirAccess(path) { scopedPath -> scopedPath.takeIf { File(it).exists() } }
-                    }.getOrNull()
-                    if (authorizedPath != null) {
-                        // 分发是挂起函数, 不能塞进 withLocalDirAccess 的非挂起块
-                        FileAssociationDispatch.dispatch(
-                            authorizedPath,
-                            onUnknownFile = { name ->
-                                stages.confirmUnknownFile(
-                                    title = syncGetString("draw"),
-                                    message = "无法识别的文件: $name\n是否按书籍文件尝试导入？",
-                                    okText = syncGetString("ok"),
-                                )
-                            },
-                        )
-                        return@withContext
-                    }
-                }
-                // 缺包确认: 阶段归本页请求 (挂起等真回执, 不用系统确认桥)
-                val action = stages.confirm(
-                    title = syncGetString("draw"),
-                    message = syncGetString("archive_not_found"),
-                    okText = syncGetString("ok"),
-                )
-                if (action == ImportConfirmAction.Ok) onNeedDownload()
-            }
         }
     }
 
@@ -806,8 +780,11 @@ object OhosPlatformCapabilities : NativePlatformCapabilities {
                     // 进程内临时访问; 普通书先复制进沙盒再分发, 长期引用不指向临时许可 (重启/退后台后必失效)
                     val fileName = mountPath.substringAfterLast('/')
                     val isVideo = VideoDirect.targetFor(mountPath, title = fileName) != null
-                    if (isVideo) {
-                        // 视频体积大且播放链直接使用地址: 不执行 K 侧字节读取, 无需登记
+                    // 音频同视频: 播放键直接使用入参地址 (native 侧 fs.openSync 吃绝对路径/URI),
+                    // 不执行 K 侧字节读取, 也不落书籍副本 —— 外部音频不得导成一本书。
+                    val isAudio = AudioDirect.targetFor(mountPath, title = fileName) != null
+                    if (isVideo || isAudio) {
+                        // 视频/音频体积大且播放链直接使用地址: 不执行 K 侧字节读取, 无需登记
                         // OhosTransientFileAccess (该表只服务 FileBookAccessor 的授权旁路)
                         FileAssociationDispatch.dispatch(
                             mountPath,
@@ -944,9 +921,7 @@ object OhosPlatformCapabilities : NativePlatformCapabilities {
             AppLog.put(message, e)
             Toasters.get().toast(message)
         } finally {
-            if (!channelClosed) {
-                runCatching { dir.deleteRecursively() }
-            }
+            if (!channelClosed) ignoreError { dir.deleteRecursively() }
         }
     }
 

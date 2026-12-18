@@ -26,6 +26,7 @@ import legado.ui.generated.resources.empty
 import legado.ui.generated.resources.help
 import legado.ui.generated.resources.ic_baseline_sort_24
 import legado.ui.generated.resources.ic_refresh_black_24dp
+import legado.ui.generated.resources.import_media_dir
 import legado.ui.generated.resources.log
 import legado.ui.generated.resources.refresh
 import legado.ui.generated.resources.remote_book
@@ -68,13 +69,12 @@ import org.jetbrains.compose.resources.stringResource
  * [RemoteBookScreen]。
  *
  * 字段语义对照原 `RemoteBookActivity` 同名字段:
- * - [items] / [selected] / [refreshTick] / [path] / [loading] / [emptyMsgVisible] /
+ * - [items] / [selected] / [path] / [loading] / [emptyMsgVisible] /
  *   [searchKey] / [checkableCount] / [sortKeyState]: 与 Activity 同名字段一一对应
  */
 data class RemoteBookUiState<T : ImportFileItem>(
     val items: List<T>,
     val selected: Set<T>,
-    val refreshTick: Int,
     val path: String?,
     val loading: Boolean,
     val emptyMsgVisible: Boolean,
@@ -107,6 +107,9 @@ interface RemoteBookUiActions<T : ImportFileItem> {
     fun onAddSelectionToBookshelf()
     fun onItemClick(item: T)
     fun onItemLongClick(item: T)
+
+    /** 右上角菜单: 把当前所在目录导入为目录书 (类型由调用方再选)。 */
+    fun onImportCurrentDir()
 }
 
 /**
@@ -124,7 +127,6 @@ fun <T : ImportFileItem> RemoteBookScreen(
     state: RemoteBookUiState<T>,
     actions: RemoteBookUiActions<T>,
 ) {
-    state.refreshTick // 消费 tick：上架标记原地变更后强制重组
     ImportScaffold(
         path = state.path,
         loading = state.loading,
@@ -215,6 +217,9 @@ private fun <T : ImportFileItem> RemoteBookActions(
     OverflowMenu { dismiss ->
         ImportMenuItem(stringResource(Res.string.server_config)) {
             dismiss(); actions.onShowServersDialog()
+        }
+        ImportMenuItem(stringResource(Res.string.import_media_dir)) {
+            dismiss(); actions.onImportCurrentDir()
         }
         ImportMenuItem(stringResource(Res.string.help)) {
             dismiss(); actions.onShowWebDavHelp()

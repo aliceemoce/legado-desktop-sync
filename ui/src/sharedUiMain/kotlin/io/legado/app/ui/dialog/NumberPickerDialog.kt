@@ -176,7 +176,9 @@ fun NumberPickerDialog(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 IconButton(
-                    onClick = { stepBy(-1) },
+                    onClick = {
+                        stepBy(-1)
+                    },
                     modifier = Modifier.size(40.dp),
                 ) {
                     Icon(
@@ -211,7 +213,9 @@ fun NumberPickerDialog(
                     modifier = Modifier.weight(1f),
                 )
                 IconButton(
-                    onClick = { stepBy(1) },
+                    onClick = {
+                        stepBy(1)
+                    },
                     modifier = Modifier.size(40.dp),
                 ) {
                     Icon(

@@ -42,17 +42,18 @@ interface DesktopWebViewEngine {
 
     /**
      * 无头 Cloudflare 挑战求解 (离屏, 复用同一浏览器会话; 语义对照 Android
-     * CloudflareInterceptor.resolveWithWebView, 30s 挑战窗由本方法超时保证):
-     * 注入 CookieStore 既有 cookie → 加载 url (UA 按 headerMap 对齐) → 每
-     * [delayTimeMs] 轮询浏览器 cookie (原生 cookie API, 含 HttpOnly), [isSolved]
-     * 命中即返回命中时该 url 的完整 cookie 串; 超过 [timeoutMs] 抛异常。
-     * 挑战页自动重导航属正常流程, 不得中断轮询。
+     * CloudflareInterceptor.resolveWithWebView): 引擎库旧值作统一判定基线并定向清理,
+     * 失败/取消收尾清本轮凭证; 读取/判定限定目标 url 实际范围。注入 CookieStore 既有
+     * cookie → 加载 url (UA 按 headerMap 对齐) → 每 [delayTimeMs] 轮询引擎库
+     * (原生 cookie API, 含 HttpOnly), [isSolved] 命中且与基线不同即返回该 url
+     * 的完整 cookie 串; 超过 [timeoutMs] 抛异常。挑战页自动重导航属正常流程, 不得中断轮询。
      */
     suspend fun awaitChallengeCookies(
         url: String,
         headerMap: Map<String, String>?,
         delayTimeMs: Long = 1000L,
         timeoutMs: Long,
+        cookieUrl: String = url,
         isSolved: (cookies: String) -> Boolean,
     ): String
 
@@ -105,12 +106,17 @@ class WebViewFetchResult(
  * 时额外显示"确定"按钮 (对照原版 `menu_ok`):
  * - [isLogin]: 点击提示并 reload, 下次导航完成自动关窗 (对照原版 check_host_cookie 分支);
  * - [saveResult]: 点击时引擎先抓取当前页 outerHTML (页面仍存活) 回传 [onSaveResult],
- *   由调用方决定关窗 (对照原版 `saveVerificationResult` 后 finish)。
+ *   由调用方决定关窗 (对照原版 `saveVerificationResult` 后 finish); 页面自身调用
+ *   `window.close()` 时先回传 [onPageCloseRequested], 由调用方抓源码后关窗。
  *
  * @param html 渲染内容 (对照 app 端 `loadDataWithBaseURL` 分支): POST / dataUri / 非 http 源
- *   由调用方先抓取解码后传入; 非空时引擎渲染 html 而非 [url]。两个引擎 (WebView2
- *   `NavigateToString` / JavaFX `loadContent`) 都无 base URL 参数, 页面相对资源按
- *   about:blank 根解析, 与原版 `loadDataWithBaseURL` 存在此语义差异 (实现时评估)。
+ *   由调用方先抓取解码后传入; 非空时引擎渲染 html 而非 [url]。三端均以 [url] 作 base 原点
+ *   (Windows 经文档请求响应替换承载, GTK/macOS 原生带 base 的 loadHtml/loadHTMLString),
+ *   页面相对资源按文章地址解析。
+ * @param headerMap 导航请求头 (对照 app 端 `loadUrl(url, headerMap)`): url 模式随文档请求
+ *   全量透传; html 模式下 GTK/macOS 的 loadHtml/loadHTMLString 不支持携带请求头, 仅
+ *   [userAgent] 生效 (Windows 文档请求可全量携带)。
+ * @param userAgent 书源 UA (空则回落 HTTP UA, 见 [effectiveUserAgent])。
  * @param isLogin 登录页语义 (对照 WebViewActivity isLogin): "确定"按钮走 check_host_cookie
  * @param saveResult 验证语义 (对照 WebViewActivity sourceVerificationEnable): "确定"按钮
  *   抓 html 回传 [onSaveResult]
@@ -122,6 +128,8 @@ class WebViewFetchResult(
  * @param sourceName 书源名 (删除源确认弹窗显示, 对照原版 sure_del + sourceName; 空时回退 cookieTag)
  * @param onSaveResult 验证回传回调 (仅 [saveResult] 时接线; 参数为页面存活时抓取的
  *   outerHTML, 引擎关闭后不可再取, 故在关窗前调用)
+ * @param onPageCloseRequested 页面请求关窗回调 (页面调用 `window.close()` 时触发, 此时页面
+ *   仍存活; 调用方须在关窗前完成验证回传或关闭动作)
  * @param onNavigated 每次导航完成回调 (参数为当前地址), cookie 回写已由引擎完成
  * @param onClosed 窗口关闭回调 (用户点 X 或代码 close 都会触发, 保证只回调一次)
  * @param onFullScreenChanged 页面元素全屏状态变化回调 (HTML5 Fullscreen API, 对照 Android
@@ -129,13 +137,16 @@ class WebViewFetchResult(
  *   WebKitGTK fullscreen-changed 信号), 供 shared 侧 WebViewScreen 隐藏顶栏并把返回键
  *   优先路由到 WebViewHost.exitFullScreen; 引擎无等价事件时不上报, 行为与未接一致
  * @param rssActions RSS 阅读模式 (2026-08-07: RSS 阅读去页面外壳, 收藏/朗读/分享/登录
- *   移入窗口工具栏; 目录不入工具栏, 弹层在主窗口会被本窗口遮挡); 非空时工具栏显示 RSS 按钮组, 动作经 [io.legado.app.help.RssToolbarActions]
- *   回调回 shared, 星收藏态经 [io.legado.app.help.RssToolbarActions.onStarChanged] 反推更新
+ *   移入窗口工具栏; 目录不入工具栏, 弹层在主窗口会被本窗口遮挡); 非空时工具栏显示 RSS 按钮组,
+ *   动作经 [io.legado.app.help.RssToolbarActions] 回调回 shared, 星收藏态经
+ *   [io.legado.app.help.RssToolbarActions.onStarChanged] 反推更新; 刷新钮回调
+ *   [io.legado.app.help.RssToolbarActions.onRefresh] (shared 侧发起明确加载), 非 RSS 窗口仍为引擎 reload
  */
 data class WebViewWindowRequest(
     val url: String,
     val title: String,
     val html: String? = null,
+    val headerMap: Map<String, String> = emptyMap(),
     val userAgent: String? = null,
     val cookieTag: String? = null,
     val sourceType: Int = SourceType.book,
@@ -143,6 +154,7 @@ data class WebViewWindowRequest(
     val isLogin: Boolean = false,
     val saveResult: Boolean = false,
     val onSaveResult: ((String?) -> Unit)? = null,
+    val onPageCloseRequested: (() -> Unit)? = null,
     val onNavigated: (String) -> Unit = {},
     val onClosed: () -> Unit = {},
     val onFullScreenChanged: (Boolean) -> Unit = {},
@@ -177,6 +189,17 @@ interface WebViewWindowHandle {
     suspend fun evaluateJavascript(script: String): String?
 
     fun reload()
+
+    /**
+     * 更新窗口承载内容 (RSS 直开窗每次明确加载结果推给原窗口, 不新开窗口)。
+     *
+     * 参数为本次实际应用的完整请求快照: 窗口标题、书源菜单目标、cookie 标签、UA 与
+     * 渲染内容都取自同一份, 不混用上一次加载的字段。 [WebViewWindowRequest.html]
+     * 非空时以 [WebViewWindowRequest.url] 为 base 原点渲染 (Windows 经文档请求响应
+     * 替换承载, GTK/macOS 原生带 base 的 loadHtml/loadHTMLString); 为空时导航到该
+     * 地址并携带 [WebViewWindowRequest.headerMap]。
+     */
+    fun loadContent(request: WebViewWindowRequest)
 
     /** 页面内是否可后退 (窗口手动历史栈), 供路由侧「页面可后退则后退」逻辑转发; 默认不支持。 */
     fun canGoBack(): Boolean = false

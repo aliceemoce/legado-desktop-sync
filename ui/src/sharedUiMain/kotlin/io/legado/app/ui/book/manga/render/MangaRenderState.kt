@@ -27,9 +27,13 @@ import androidx.compose.ui.util.lerp
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookSource
 import io.legado.app.help.coroutine.IoDispatcher
+import io.legado.app.help.image.mangaPageCacheKey
+import io.legado.app.ui.book.manga.ChapterMoveOwner
 import io.legado.app.ui.book.manga.config.MangaColorFilterConfig
 import io.legado.app.ui.book.manga.entities.BaseMangaPage
 import io.legado.app.ui.book.manga.entities.MangaPage
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -51,7 +55,7 @@ import kotlin.math.ceil
  * 平台注入点（app/desktop 各自提供）：
  * - [clickActionAt]：点击九宫格动作判定（app 用 ClickArea+AppConfig，desktop 默认无点击动作）。
  * - [onContainerSizeExtra]：容器尺寸变化时的额外回调（app 用来重设 ClickArea 矩形）。
- * - [preloadExecutor]：图片预加载执行体（Android/iOS/desktop 经 Coil3 WRITE_ONLY 预载到内存缓存;
+ * - [preloadExecutor]：图片预加载执行体（Android/iOS/desktop 经 Coil3 预载到内存缓存, 已缓存的页直接命中;
  *   鸿蒙无 coil3 变体, 预载回填共享磁盘缓存）。
  * - [MangaPageRenderer]：GIF 单元格渲染器接口（app 用 MangaDrawableGifPlayer，desktop 用 MangaAnimatedImageRenderer）。
  */
@@ -60,10 +64,16 @@ class MangaRenderState {
     val listState = LazyListState()
 
     var items by mutableStateOf<List<BaseMangaPage>>(emptyList())
+    /** 列表最前占位占的布局位数 (0/1, 渲染层组合期赋值): 布局下标减它才是 [items] 下标 */
+    var headerCount = 0
+    /** 定位请求在途 (组合期赋值): 初始打开/菜单切章/重载的定位生效前, 列表停在起始下标不算用户停到占位上 */
+    var jumpPending = false
     /** [items] 所属内容批次的归属书籍 (同一组合赋值): 定位生效一刻核对请求是否仍与内容同源 */
     var contentBookUrl by mutableStateOf("")
     /** [items] 所属内容批次的装载代际 (同一组合赋值), 与 [contentBookUrl] 配套核对 */
     var contentGeneration by mutableStateOf(0)
+    /** 当前活动章节索引 (同一组合赋值): 拖动定位生效一刻核对申请是否仍属当前活动章 */
+    var curChapterIndex by mutableStateOf(0)
     var horizontal by mutableStateOf(false)
     var colorFilterConfig by mutableStateOf(MangaColorFilterConfig())
     var grayEnabled by mutableStateOf(false)
@@ -73,14 +83,20 @@ class MangaRenderState {
     var bookSource: BookSource? = null
 
     // ---- 由调用方注入的回调 ----
+    /** 期望 owner 是否与共享实时状态一致 (Content 注入的只读查询, 无锁/token/IO);
+     *  拖动定位 resolve 生效一刻与滚动生效回执前核对真实当前 owner */
+    var isOwnerCurrent: (ChapterMoveOwner) -> Boolean = { false }
     var onAction: (Int) -> Unit = {}
     var onLongTap: () -> Boolean = { false }
     /**
      * 居中页变化。第二参 = 本次上报是否来自 items 重建后的"按 key 重锚"而非真实滚动
      * (见 [MangaRenderLayer] 内的基线判定): 重锚不代表用户滚动, 不得据此跨章,
      * 但它携带的页码是有效的, 调用方应照常同步章内页码。
+     * 第三参 = 事件产生帧同批冻结的渲染批次 owner (item/活动章/书/源/代际同帧取),
+     * 接收方据此丢弃迟到事件, 不从回调执行时的活值拼装。
      */
-    var onCenterItemChanged: (Int, Boolean) -> Unit = { _, _ -> }
+    var onCenterItemChanged: (BaseMangaPage, Boolean, ChapterMoveOwner) -> Unit =
+        { _, _, _ -> }
     var onScrollIdle: () -> Unit = {}
     var onAutoPageTick: () -> Unit = {}
     var onGifTurnPage: () -> Boolean = { false }
@@ -90,7 +106,7 @@ class MangaRenderState {
     var clickActionAt: (Float, Float) -> Int = { _, _ -> -1 }
     /** 容器尺寸变化的额外回调（app 用来重设 ClickArea 矩形） */
     var onContainerSizeExtra: ((IntSize) -> Unit)? = null
-    /** 图片预加载执行体（app 用 Coil3 WRITE_ONLY 写内存缓存，desktop 不预加载） */
+    /** 图片预加载执行体（缓存未命中才取数解码写内存缓存） */
     var preloadExecutor: (suspend (url: String, book: Book, source: BookSource?) -> Unit)? = null
 
     // ---- 组合期注入 ----
@@ -304,11 +320,15 @@ class MangaRenderState {
 
     // ---- 列表定位/翻页(原 Activity 直调 RV) ----
 
+    /**
+     * 视口中心所在项的 items 下标 (已扣除头部占位占的布局位); 中心落在首/尾占位条上时分别为
+     * -1 / items.size, 调用方按越界处理
+     */
     fun centerItemIndex(): Int {
         val li = listState.layoutInfo
         val center = (li.viewportStartOffset + li.viewportEndOffset) / 2
         return li.visibleItemsInfo.firstOrNull { center >= it.offset && center < it.offset + it.size }
-            ?.index ?: -1
+            ?.index?.minus(headerCount) ?: -1
     }
 
     fun canScroll(direction: Int): Boolean =
@@ -321,15 +341,49 @@ class MangaRenderState {
         val onApplied: (() -> Unit)? = null,
     )
 
-    var pendingScroll by mutableStateOf<PendingScroll?>(null)
+    /** 登记的安装/丢弃/提交串行锁: 核验身份、置空与回执在同一临界区内原子完成 */
+    private val pendingScrollLock = SynchronizedObject()
+
+    var pendingScroll: PendingScroll? by mutableStateOf<PendingScroll?>(null)
+        private set
 
     /**
      * 登记定位 (原 scrollToPositionWithOffset)；[onApplied] 在定位生效后回调。
      * 下标不在此刻固化: [resolve] 在渲染层生效一刻按活列表重新解析, 避免"登记后 items 重建
      * (前章插入/移除), 裸下标被新列表错误解释"的漂移。
+     *
+     * @return 本次登记的请求对象 (消费/丢弃按引用身份; 登记在锁内原子安装)
      */
-    fun scrollToPosition(resolve: () -> Int?, onApplied: (() -> Unit)? = null) {
-        pendingScroll = PendingScroll(resolve, onApplied)
+    fun scrollToPosition(resolve: () -> Int?, onApplied: (() -> Unit)? = null): PendingScroll =
+        synchronized(pendingScrollLock) {
+            PendingScroll(resolve, onApplied).also { pendingScroll = it }
+        }
+
+    /** 只按引用身份丢弃登记: [expected] 仍是当前登记才置空; 已有新登记则不动。 */
+    fun discardPendingScroll(expected: PendingScroll): Boolean =
+        synchronized(pendingScrollLock) {
+            if (pendingScroll !== expected) {
+                false
+            } else {
+                pendingScroll = null
+                true
+            }
+        }
+
+    /**
+     * 只按引用身份提交成功: 身份核验与置空在锁内原子完成; 回执在锁外同步执行
+     * (回执链路会进进度门禁, 不得反向嵌套本锁)。登记仅限 Compose UI 线程
+     * (组合/事件回调), 置空与回执之间无挂起点, 不存在新登记插入的窗口;
+     * 新登记已出现时本调用已返回 false (不清新登记/不回执旧页)。
+     */
+    fun consumePendingScroll(expected: PendingScroll): Boolean {
+        val onApplied = synchronized(pendingScrollLock) {
+            if (pendingScroll !== expected) return false
+            pendingScroll = null
+            expected.onApplied
+        }
+        onApplied?.invoke()
+        return true
     }
 
     private fun viewportMainAxisSize(): Int {
@@ -411,40 +465,139 @@ class MangaRenderState {
     // 平台无关的区间簿记 + 调用 [preloadExecutor] 执行实际图片预加载(Android/iOS/desktop 用 Coil3,
     // 鸿蒙回填磁盘缓存)
 
+    /**
+     * 预载设置值。0 不限制: 窗口按阅读方向取到 items 边界, 不设容量、不挤出。
+     * 1..30 为 N: 在途容量 1.5N; 核心区 = 可见区间前后各 N/2 页, 永不被挤出;
+     * 阅读方向额外给 N − N/2 页, 容量不足时非阅读方向远端先让位。
+     */
     var preloadCount = 0
+    /**
+     * 已预载批次的归属 (contentBookUrl to contentGeneration); null = 尚未为任何批次预载。
+     * 只用于簿记收敛: 批次一变就丢弃已完成记录 (在途任务保留), 避免记录随阅读会话无限增长。
+     */
+    private var preloadedOwner: Pair<String, Int>? = null
     private var lastVisibleFirst = -1
-    private var lastVisibleLast = -1
-    private var preloadedRange = IntRange.EMPTY
-    private val preloadTargets = ArrayDeque<Job>()
+    private val preloadLock = SynchronizedObject()
+    /** 预载簿记表: 页键 (内存缓存 key) → 在途任务 (null = 已完成)。同页只提交一次, 完成不占容量, 被挤出才删除 */
+    private val preloaded = HashMap<String, Job?>()
 
-    fun onVisibleRangeChanged(first: Int, last: Int) {
-        if (first < 0 || preloadCount <= 0) return
+    /**
+     * 可见区间变化时按窗口补交预载: 窗口 = 核心区 + 阅读方向额外 N/2 页。
+     * 容量满时只挤比新页更不重要的在途任务, 挤不出就不提交 (下次触发再试)。
+     */
+    fun onVisibleRangeChanged(layoutFirst: Int, layoutLast: Int) {
+        if (layoutFirst < 0) return
+        // 头部占位占一个布局位: 预载范围按 items 下标算, 占位自身越界由 getOrNull 跳过
+        val first = (layoutFirst - headerCount).coerceAtLeast(0)
+        val last = layoutLast - headerCount
+        // 换批 (换书/换源): 页键含书与书源, 同坐标页属于新书源时键不同, 自然重新预载。
+        // 判定只用批次归属/代际, 不用 contentEpoch (同代每页进度发布会反复重置)。
+        // 空批 (换源后正文未就绪, first 不合法) 在上一行已早退, 不会消耗这次重置。
+        val owner = contentBookUrl to contentGeneration
+        if (owner != preloadedOwner) {
+            preloadedOwner = owner
+            synchronized(preloadLock) { preloaded.entries.removeAll { it.value == null } }
+            lastVisibleFirst = -1
+        }
         val forward = first >= lastVisibleFirst
         lastVisibleFirst = first
-        lastVisibleLast = last
-        val range = if (forward) {
-            (last + 1)..(last + preloadCount)
-        } else {
-            (first - preloadCount) until first
-        }
         val snapshot = items
         val book = book ?: return
+        // 书源与 book/items 同批冻结: 换源后 bookSource 是活字段, 在 IO lambda 内晚读会把
+        // 旧批次图片交给新书源去取图/写缓存
+        val source = bookSource
         val exec = preloadExecutor ?: return
+        val scope = scope ?: return
+        val n = preloadCount
+        val half = n / 2
+        // 0: forward 取当前可见末页之后到 items 末页, reverse 取 items 首页到当前可见首页之前
+        // (items 是已装载窗口, 有限边界自然收敛, 不预扫整本书)。
+        val range = when {
+            n == 0 && forward -> (last + 1)..snapshot.lastIndex
+            n == 0 -> 0 until first
+            forward -> (first - half)..(last + n)
+            else -> (first - n)..(last + half)
+        }
+        // 挤出要按页在当前 items 里的下标算距离 (换章/插入后下标会漂移), 只在容量满时现算
+        val indexByKey by lazy {
+            snapshot.withIndex()
+                .filter { it.value is MangaPage }
+                .associate { (i, page) -> mangaPageCacheKey(book, (page as MangaPage).mImageUrl, source) to i }
+        }
         for (pos in range) {
-            if (pos in preloadedRange) continue
+            // 可见页由显示请求负责, 不重复预载
+            if (pos in first..last) continue
             val item = snapshot.getOrNull(pos) as? MangaPage ?: continue
-            // 必须切 IO: [scope] 来自 rememberCoroutineScope, 上下文是 UI 调度器, 而预载执行体
-            // 里是阻塞的整体读盘/socket 读取/解密 JS/写盘 (desktop/iOS/鸿蒙都直连字节链路),
-            // 留在 UI 线程上跑 = 预载几张图就卡几张图的时间
-            val job = scope?.launch(IoDispatcher) { exec(item.mImageUrl, book, bookSource) }
-                ?: return
-            preloadTargets.addLast(job)
-            // 队列长度对齐 maxPreload: 滑出窗口的旧预载请求取消
-            while (preloadTargets.size > preloadCount) {
-                preloadTargets.removeFirst().cancel()
+            val key = mangaPageCacheKey(book, item.mImageUrl, source)
+            var evicted: Job? = null
+            val job = synchronized(preloadLock) {
+                if (preloaded.containsKey(key)) return@synchronized null
+                if (n > 0 && preloaded.count { it.value != null } >= n + half) {
+                    val victim = leastValuable(indexByKey, first, last, half, forward, key)
+                        ?: return@synchronized null
+                    evicted = preloaded.remove(victim)
+                }
+                // 准入了才起协程; 必须切 IO: [scope] 来自 rememberCoroutineScope, 上下文是 UI 调度器,
+                // 而预载执行体里是阻塞的整体读盘/socket 读取/解密 JS/写盘 (四端都直连字节链路),
+                // 留在 UI 线程上跑 = 预载几张图就卡几张图的时间。IO 调度器只排队不就地执行, 锁内 launch 安全
+                scope.launch(IoDispatcher) { exec(item.mImageUrl, book, source) }
+                    .also { preloaded[key] = it }
+            }
+            // 锁外取消, 避免取消回调在持锁期间重入
+            evicted?.cancel()
+            if (job == null) continue
+            // 完成/取消即释放容量 (null 仍占簿记位, 同批不再重提); 回调在 IO 线程执行。
+            // 按引用比对: 本任务被挤出后同页已重提新任务时不得误记新任务已完成
+            job.invokeOnCompletion {
+                synchronized(preloadLock) { if (preloaded[key] === job) preloaded[key] = null }
             }
         }
-        preloadedRange = range
+    }
+
+    /**
+     * 页相对可见区的重要性 (side, dist): side 0 = 不在 items 里 (换批残留), 1 = 非阅读方向远端,
+     * 2 = 阅读方向远端; 同 side 距可见区越远越不重要 (见 [lessImportant])。
+     * 核心区 (可见区间前后各 [half] 页) 返回 null, 永不挤出。
+     */
+    private fun importance(
+        pos: Int?,
+        first: Int,
+        last: Int,
+        half: Int,
+        forward: Boolean,
+    ): Pair<Int, Int>? {
+        if (pos == null) return 0 to 0
+        val dist = when {
+            pos < first -> first - pos
+            pos > last -> pos - last
+            else -> 0
+        }
+        if (dist <= half) return null
+        val nonReadingSide = if (forward) pos < first else pos > last
+        return (if (nonReadingSide) 1 else 2) to dist
+    }
+
+    private fun lessImportant(a: Pair<Int, Int>, b: Pair<Int, Int>): Boolean =
+        a.first < b.first || (a.first == b.first && a.second > b.second)
+
+    /** 容量满时挑最不重要的在途任务; 没有比新页 [newKey] 更不重要的返回 null */
+    private fun leastValuable(
+        indexByKey: Map<String, Int>,
+        first: Int,
+        last: Int,
+        half: Int,
+        forward: Boolean,
+        newKey: String,
+    ): String? {
+        // 新页在核心区时比一切都重要
+        val newRank = importance(indexByKey[newKey], first, last, half, forward) ?: (3 to 0)
+        var worst: Pair<String, Pair<Int, Int>>? = null
+        for ((key, job) in preloaded) {
+            if (job == null) continue
+            val rank = importance(indexByKey[key], first, last, half, forward) ?: continue
+            if (worst == null || lessImportant(rank, worst.second)) worst = key to rank
+        }
+        return worst?.takeIf { lessImportant(it.second, newRank) }?.first
     }
 
     // ---- GIF 播完翻页装填注册表(原 Activity 遍历 RV children) ----

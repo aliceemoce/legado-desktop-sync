@@ -12,6 +12,7 @@ import io.legado.app.help.StartupMaintenanceShared
 import io.legado.app.help.book.BookHelpProviders
 import io.legado.app.help.book.BookImageStorageProviders
 import io.legado.app.help.book.BookStorageProviders
+import io.legado.app.help.compat.CompatPacks
 import io.legado.app.help.book.JvmBookImageStorage
 import io.legado.app.help.book.JvmBookStorage
 import io.legado.app.help.book.JvmLocalBookLocator
@@ -32,7 +33,6 @@ import io.legado.app.help.service.DesktopUpdateBookCallback
 import io.legado.app.help.service.UpdateBookCallbacks
 import io.legado.app.help.service.registerDesktopServiceLauncher
 import io.legado.app.help.source.SourceHelp
-import io.legado.app.help.source.SourceHelpAccessors
 import io.legado.app.help.storage.registerJvmDataStorage
 import io.legado.app.help.toast.registerDesktopToaster
 import io.legado.app.help.tts.TtsEngineProvider
@@ -65,6 +65,7 @@ import io.legado.desktop.help.book.DesktopBookHelpAccessor
 import io.legado.desktop.help.book.DesktopZipFileWrapperFactory
 import io.legado.desktop.help.book.registerDesktopBookshelfManagePlatform
 import io.legado.desktop.help.changecover.DesktopCoverStorageService
+import io.legado.desktop.help.compat.DesktopCompatPackPlatform
 import io.legado.desktop.help.changesource.registerDesktopChangeBookSourcePlatform
 import io.legado.desktop.help.config.registerDesktopPasswordProvider
 import io.legado.desktop.help.initDesktopDefaultData
@@ -74,7 +75,6 @@ import io.legado.desktop.help.registerDesktopAppUpdate
 import io.legado.desktop.help.registerDesktopDirectLinkUploadProviders
 import io.legado.desktop.help.registerDesktopFileCacheProvider
 import io.legado.desktop.help.registerDesktopRegexErrorHandler
-import io.legado.desktop.help.source.DesktopSourceHelpAccessor
 import io.legado.desktop.help.source.registerDesktopSourceProviders
 import io.legado.desktop.help.storage.registerDesktopBackupRestoreHook
 import io.legado.desktop.extension.registerDesktopExtensionCompat
@@ -86,6 +86,7 @@ import io.legado.desktop.model.DesktopCacheBook
 import io.legado.desktop.model.registerDesktopReadBookPlatform
 import io.legado.desktop.model.webBook.registerDesktopWebBookProviders
 import io.legado.desktop.tts.DesktopHttpTtsPlayer
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
@@ -168,12 +169,6 @@ object DesktopCore {
         // 2. native 库定位: 有文件即设属性, 让 quickjs 模块 Platform.kt 候选1 System.load 加载
         if (quickjsLibFile != null && quickjsLibFile.isFile) {
             System.setProperty("legado.quickjs.lib", quickjsLibFile.absolutePath)
-            AppLog.put("quickjs native 库已定位: ${quickjsLibFile.absolutePath}", tag = TAG)
-        } else {
-            AppLog.put(
-                "quickjs native 库未定位 (${quickjsLibFile ?: "未提供"}), 回落 Platform.kt 候选路径",
-                tag = TAG,
-            )
         }
     }
 
@@ -196,9 +191,13 @@ object DesktopCore {
      */
     fun warmUpNativeDependencies() {
         Thread({
-            runCatching {
+            try {
                 java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment().allFonts
-            }.onFailure { AppLog.put("AWT 字体环境预热失败 (不影响功能)", it) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                AppLog.put("AWT 字体环境预热失败 (不影响功能)", e)
+            }
         }, "native-dep-warm").apply {
             isDaemon = true
             start()
@@ -246,6 +245,8 @@ object DesktopCore {
         UpdateBookCallbacks.registerDefault(DesktopUpdateBookCallback)
         // 注册桌面端 AppFilesDir (~/.legado/files), 供 BackupShared/RestoreShared 与配置存储 (filesDir 文件) 共用; 早于配置注册 (首次读配置即解析该目录)
         registerDesktopAppFilesDir()
+        // 可选运行时类加载器供插件扩展先使用; 必须在任何 extension loader 初始化之前注册。
+        CompatPacks.register(DesktopCompatPackPlatform)
         // 备份格式兼容性: 注册桌面端 config provider
         // - PreferenceProvider + AppConfigAccessor
         // - ReadBookConfigProviders + ThemeConfigProviders (备份格式兼容性补齐, 供 BackupShared 用)
@@ -359,13 +360,17 @@ object DesktopCore {
         // 不用 Coroutine.async: 它的 executeContext 是 mainDispatcher, 启动期 EDT 正忙首帧。
         // 失败不阻断启动 (首帧会再触发同一条路径), 但必须落日志。
         Thread({
-            runCatching {
+            try {
                 kotlinx.coroutines.runBlocking {
                     val db = AppDbProviders.get()
                     db.bookGroupDao.flowShow().first()
                     db.bookDao.flowByGroup(io.legado.app.data.entities.BookGroup.IdAll).first()
                 }
-            }.onFailure { AppLog.put("Room 开库预热失败 (不影响功能, 首帧会重新触发开库)", it) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                AppLog.put("Room 开库预热失败 (不影响功能, 首帧会重新触发开库)", e)
+            }
         }, "room-open-warm").apply {
             isDaemon = true
             start()
@@ -411,15 +416,12 @@ object DesktopCore {
             // 注: jsoup clientFactory 亦随 HTTP 层提前, 书源 JS 首次 eval 前网络栈必就绪
             // 3. BackstageWebView (内嵌浏览器引擎: Windows 走系统自带 WebView2 Runtime) —
             //    UI 绑定, 由 :desktop Main.kt 的 registerDesktopSecondaryProviders 注册
-            // 4. 本地书定位器 (独立, 供 BookshelfManagePlatform.deleteLocalBook 用)
+            // 4. 本地书定位器，供文件访问与下架清理使用
             LocalBookLocators.register(JvmLocalBookLocator())
             // 5. CbzFile 相关: ZipFileWrapperFactory (纯 zip, 无重依赖) 在此注册;
             //    BitmapProviders (skia 漫画位图) UI 绑定, 同上由 :desktop 注册
             ZipFileWrapperFactoryProviders.register(DesktopZipFileWrapperFactory)
-            // 6. EpubFile 相关 (DesktopFileBookAccessor 依赖 junrar/commons-compress/pdfbox) —
-            //    UI 绑定, 同上由 :desktop 注册
-            // 7. SourceHelp (独立, 供 shared SourceHelp.saveSource/deleteBookSource 调用)
-            SourceHelpAccessors.register(DesktopSourceHelpAccessor())
+            // 6. EPUB 本地书访问器及 PDF 渲染后端由 :desktop 注册。
             // 8. 服务启动器 (依赖 AppDbProviders + BookHelpProviders + BookStorageProviders, 已同步注册)
             registerDesktopServiceLauncher()
             // 8b. Web 服务 provider 已提前到阶段1同步注册 (开关显隐判据须首组合前就绪, 见
@@ -430,7 +432,7 @@ object DesktopCore {
             registerDesktopSourceProviders()
             // 10b. 正则替换错误处理 provider (供 shared JvmRegexReplacer / JsExtensionsCommon 调用,
             //      必须在 WebBook 编排层 + JS 引擎首次 eval 之前注册);
-            //      压缩文件解压 provider (DesktopArchiveProvider → junrar/commons-compress) 留 :desktop
+            //      ZIP 解压 provider 由 :desktop 注册。
             registerDesktopRegexErrorHandler()
             // 11. WebBook 编排层 (依赖 AppDbProviders.replaceRuleDao 已就绪);
             //     Web 服务封面/插图 provider (DesktopImageControllerProvider)
@@ -508,13 +510,13 @@ object DesktopCore {
      * 改存 oldCovers/ 相对引用。
      */
     private suspend fun repairLegacyStoredCoverRefs() {
-        runCatching {
+        try {
             val coversDir = File(desktopAppRootDir(), "covers")
             // 早退两条判据都比下面的 all() 全表读便宜: covers 目录不存在时同名封面文件必不存在
             // (candidate.isFile 全假), 书架 0 行时无行可修; 空库/全新用户启动不再物化全部 Book 实体
-            if (!coversDir.isDirectory) return@runCatching
+            if (!coversDir.isDirectory) return
             val bookDao = AppDbProviders.get().bookDao
-            if (bookDao.allBookCount() == 0) return@runCatching
+            if (bookDao.allBookCount() == 0) return
             bookDao.all().forEach { book ->
                 val coverUrl = book.coverUrl ?: return@forEach
                 // 仅旧格式 (file: URI / 绝对路径); 相对引用与网络 URL 跳过
@@ -527,7 +529,11 @@ object DesktopCore {
                 book.coverUrl = "$OLD_COVERS_REF_SEGMENT/${candidate.name}"
                 bookDao.update(book)
             }
-        }.onFailure { AppLog.put("封面引用修复失败\n${it.message}", it) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            AppLog.put("封面引用修复失败\n${e.message}", e)
+        }
     }
 }
 

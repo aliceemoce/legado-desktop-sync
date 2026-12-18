@@ -6,6 +6,7 @@ import com.sun.jna.platform.win32.User32
 import com.sun.jna.platform.win32.WinDef
 import com.sun.jna.platform.win32.WinUser
 import io.legado.app.help.RssToolbarActions
+import io.legado.app.utils.ignoreError
 import io.legado.desktop.help.webview.BrowserToolbar
 import io.legado.desktop.help.webview.ToolbarAction
 import io.legado.desktop.help.win.ComCtl32
@@ -45,8 +46,8 @@ internal class WebView2Toolbar(
     isLogin: Boolean,
     saveResult: Boolean,
     private val rssActions: RssToolbarActions? = null,
-    /** 书源 key (cookieTag): 非空时溢出菜单显示 禁用源/删除源 (对照原版 web_view.xml, 2026-08-08)。 */
-    private val sourceKey: String? = null,
+    /** 当前书源 key (cookieTag): 非空时溢出菜单显示 禁用源/删除源 (对照原版 web_view.xml, 2026-08-08)。 */
+    private var sourceKey: String? = null,
 ) : BrowserToolbar {
 
     override var onAction: ((ToolbarAction) -> Unit)? = null
@@ -214,7 +215,7 @@ internal class WebView2Toolbar(
     }
 
     private fun fire(action: ToolbarAction) {
-        runCatching { onAction?.invoke(action) }
+        ignoreError { onAction?.invoke(action) }
     }
 
     /** 溢出菜单 (loop 线程): 按钮下方弹出, 浏览器打开/拷贝 URL (2026-08-07: 无刷新项)
@@ -283,6 +284,11 @@ internal class WebView2Toolbar(
     /** 页面标题: 仅同步 OS 窗口标题栏 (工具栏不绘制标题)。 */
     fun updateTitle(value: String) {
         menuUser32.SetWindowTextW(hwnd, value)
+    }
+
+    /** 更新书源菜单目标 (loop 线程)。 */
+    fun updateSourceKey(value: String?) {
+        sourceKey = value
     }
 
     // -------------------- 工具 --------------------

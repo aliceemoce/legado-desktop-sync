@@ -64,7 +64,7 @@ val name = "legado"
 val version = providers.gradleProperty("appVersion").orNull ?: "3.${releaseTime()}"
 
 // 共存构建 (CI 传 -PcoexistBuild=true): 包名后缀与 APK 文件名后缀同源,
-// 与原包名版本可同时安装, 且 releaseA 字样是应用内更新识别渠道变体的依据 (AppReleaseInfo)
+// 与原包名版本可同时安装, 且 releaseA 字样是应用内更新挑选共存安装包的依据 (AppReleaseInfo.isCoexist)
 val coexistBuild = providers.gradleProperty("coexistBuild").orNull == "true"
 val gitCommits = providers.exec {
     commandLine("git", "rev-list", "HEAD", "--count")
@@ -72,7 +72,11 @@ val gitCommits = providers.exec {
 
 android {
     namespace = "io.legado.app"
-    compileSdk = 37
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 1
+        }
+    }
 
     signingConfigs {
         // minSdk 24, v2/v3 签名已足够, 关闭 v1 省去 APK 内 JAR 签名清单 (CERT.SF+MANIFEST.MF ~220KB)
@@ -97,12 +101,13 @@ android {
         versionCode = 10000 + gitCommits
         versionName = version
         minSdk = 24
-        targetSdk = 36
+        targetSdk = 37
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         base.archivesName.set("${name}_${version}")
 
         val cronetVersion = libs.versions.cronet.get()
-        val cronetMainVersion = cronetVersion.substring(0, cronetVersion.indexOf('.')) + ".0.0.0"
+        // cronet-bundled 500.1.0 内置 Chromium 155，升级 cronet 时同步核对内核主版本
+        val cronetMainVersion = "155.0.0.0"
         buildConfigField("String", "Cronet_Version", "\"$cronetVersion\"")
         buildConfigField("String", "Cronet_Main_Version", "\"$cronetMainVersion\"")
     }
@@ -181,6 +186,7 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_21
         targetCompatibility = JavaVersion.VERSION_21
+        isCoreLibraryDesugaringEnabled = true
     }
 
     packaging {
@@ -191,6 +197,8 @@ android {
         resources.excludes.add("google/protobuf/**")
         resources.excludes.add("kotlin/**")
         resources.excludes.add("META-INF/versions/**")
+        // commons-codec 的 Beider-Morse 规则资源: 代码已被 R8 剥离, 运行时无调用方
+        resources.excludes.add("org/apache/commons/codec/**")
         // quick-transfer-core 的 tc 词典(1.2MB)运行时不读: 走 RemoteAssetsUtils 缓存/远程下载
         resources.excludes.add("tc/*")
         // 依赖 jar 自带的运行时无用载荷: kotlinx-coroutines 调试探测文件 / Kotlin 工具元数据 /
@@ -207,15 +215,12 @@ android {
     lint {
         disable += listOf(
             "MissingTranslation", "NewerVersionAvailable", "GradleDependency",
-            // targetSdk 36 是产品决策 (升 37 引入 Android 16 行为变更, 需单独回归验证)
+            // targetSdk 固定 37 是产品决策，不随 compileSdk 的 minorApiLevel 自动调整
             "OldTargetApi",
             // AGP 8.13.2 是刻意保持 (AGP 9 破坏性变更, 见 build-logic 注释), 暂不升级
             "AndroidGradlePluginVersion",
             // media3/appcompat 私有资源: 依赖版本固定, 资源稳定存在, 保留引用
             "PrivateResource",
-            // 代码库只用 md2 (androidx.compose.material) 组件; material3 仅经 ui-tooling
-            // 传递依赖进入 classpath, 源码无任何 material3 使用, 属误报
-            "UsingMaterialAndMaterial3Libraries",
         )
     }
 }
@@ -273,6 +278,7 @@ androidComponents {
 }
 
 dependencies {
+    coreLibraryDesugaring(libs.desugar.jdk)
     testImplementation(libs.junit)
     // JVM 单测解析 TvBox json/聚合返回体需要真实 org.json (android.jar 的 org.json 在单测里是 stub)
     testImplementation(libs.json)
@@ -333,18 +339,17 @@ dependencies {
     // TVBox spider jar 的壳面 (com.github.catvod.utils.Json / bean.Header 及 jar 自带 Gson 调用)
     implementation(libs.gson)
     // jar 级 Init 后台任务 (配置中心二维码) 引用 zxing, FongMi 宿主同样内置
-    implementation("com.google.zxing:core:3.5.3")
+    implementation(libs.zxing.core)
     implementation(libs.okio)
     implementation(libs.play.services.cronet)
-    implementation(libs.cronet.api)
-    implementation(libs.cronet.embedded)
+    implementation(libs.cronet.core)
+    implementation(libs.cronet.bundled)
 
     implementation(libs.coil3.compose)
     implementation(libs.coil3.gif)
     implementation(libs.coil3.network.okhttp)
 
     implementation(libs.androidsvg)
-    implementation(libs.libarchive)
 
     implementation(libs.hutool.crypto)
 }

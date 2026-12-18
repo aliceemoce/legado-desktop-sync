@@ -137,6 +137,28 @@ class AppNavigator(
     fun isTopOverlayDismissibleOnBack(): Boolean =
         overlayBackStack.isTopDismissibleOnBack()
 
+    private val _predictiveBackPreviewSuppressed = MutableStateFlow(false)
+
+    /**
+     * 栈顶页要求不预览整页返回动画 (如远程书目录深度内返回只退一级目录)。
+     *
+     * 单槽带 owner: 只有当前设置者能清除, 避免旧页面的收尾清掉新页面的设置。
+     */
+    val predictiveBackPreviewSuppressed: StateFlow<Boolean> =
+        _predictiveBackPreviewSuppressed.asStateFlow()
+
+    private var predictiveBackOwner: RouteEntryId? = null
+
+    fun setPredictiveBackPreviewSuppressed(owner: RouteEntryId, suppressed: Boolean) {
+        if (suppressed) {
+            predictiveBackOwner = owner
+            _predictiveBackPreviewSuppressed.value = true
+        } else if (predictiveBackOwner == owner) {
+            predictiveBackOwner = null
+            _predictiveBackPreviewSuppressed.value = false
+        }
+    }
+
     /** 关闭顶层 Overlay; 栈顶挂起 (窗口已隐藏) 时跳过并返回 false, 返回链继续落到路由层。 */
     fun dismissTopOverlaySkipSuspended(): Boolean {
         if (isTopOverlaySuspended()) return false
@@ -145,6 +167,10 @@ class AppNavigator(
     private val targetedResults = backStack.value.associate { entry ->
         entry.id to Channel<RouteResult>(Channel.UNLIMITED)
     }.toMutableMap()
+
+    // 复用页收到的新导航 (对照原版 singleTask/singleTop 的 onNewIntent): 再次导航到已存在的页
+    // 时参数可能完全相同, 页面靠参数变化察觉不到; 每次复用导航投递一次, 页面按新参数重跑
+    private val reuseIntents = mutableMapOf<RouteEntryId, Channel<AppRoute>>()
 
     // Overlay 结果流: Dialog/Sheet 关闭时回传 payload (如分组选择/换封面结果)
     private val _overlayResults = MutableSharedFlow<OverlayResult>(extraBufferCapacity = 16)
@@ -179,18 +205,23 @@ class AppNavigator(
         // 挡视线, 观感更差 (2026-09 实测回退)。
         // 注: 弹新 Overlay 不走本逻辑 —— 对话框之间默认叠放, 见 [showOverlay]。
         dismissDialogOverlays()
+        val priorIds = backStack.value.mapTo(HashSet()) { it.id }
         val result = routeBackStack.pushWithLaunchMode(
             route = route,
             resultKey = resultKey,
             sharedToken = sharedToken,
         )
+        if (result.entryId in priorIds) {
+            reuseIntents.getOrPut(result.entryId) { Channel(Channel.CONFLATED) }.trySend(route)
+        }
         // 单例页复用: 它上面的页已被移除 (对照原版 singleTask 销毁上层 Activity),
         // 结果通道与刷新回调一并释放, 否则被移除页的协程挂在自己的通道上永不结束
         result.removed.forEach { removedEntry ->
             targetedResults.remove(removedEntry.id)?.close()
+            reuseIntents.remove(removedEntry.id)?.close()
             refreshHandlers.remove(removedEntry.id)
         }
-        targetedResults.getOrPut(result.entryId) { Channel(Channel.UNLIMITED) }
+        if (result.entryId !in targetedResults) targetedResults[result.entryId] = Channel(Channel.UNLIMITED)
         return result.entryId
     }
 
@@ -207,6 +238,30 @@ class AppNavigator(
             .receiveAsFlow()
     }
 
+    /**
+     * 接收只在指定复用页上发生的新导航 (对照原版 onNewIntent)。
+     *
+     * 页面首次建立仍用自己的路由参数; 之后每次复用导航 (含参数完全相同的再次选择) 在这里
+     * 收到一次, 因此不需要靠"参数值是否变化"判断有没有发生新请求。
+     */
+    fun newIntentsFor(entryId: RouteEntryId): Flow<AppRoute> {
+        if (backStack.value.none { it.id == entryId }) return emptyFlow()
+        return reuseIntents
+            .getOrPut(entryId) { Channel(Channel.CONFLATED) }
+            .receiveAsFlow()
+    }
+
+    /**
+     * 更新指定页面 entry 的书籍冷恢复种子 (页面初装对账/编辑/换源/导入后调用)。
+     *
+     * 只并入下次编码的导航快照: 不从栈中逐出/重建页面, 不发新导航 (不写 [reuseIntents]),
+     * 不改变 entry 身份与转场 token —— 首次已接纳过的模型不因此重放, 真实新意图照常经
+     * [newIntentsFor]/新快照送达。页面已被新导航换到别的书时种子随复用丢弃, 不会来回重绑。
+     */
+    fun updateBookRef(entryId: RouteEntryId, ref: BookRef) {
+        routeBackStack.updateBookRef(entryId, ref)
+    }
+
     fun registerRefreshHandler(entryId: RouteEntryId, handler: () -> Unit) {
         refreshHandlers[entryId] = handler
     }
@@ -221,12 +276,16 @@ class AppNavigator(
         return true
     }
 
+    /**
+     * 替换栈顶页。
+     */
     fun replace(route: AppRoute): RouteEntryId {
         // replace 同样是新导航动作 (当前无调用点, 预留防止未来遗漏), 先关对话框类 overlay
         dismissDialogOverlays()
         val replacedEntryId = currentEntry.id
         val entryId = routeBackStack.replace(route)
         targetedResults.remove(replacedEntryId)?.close()
+        reuseIntents.remove(replacedEntryId)?.close()
         refreshHandlers.remove(replacedEntryId)
         targetedResults[entryId] = Channel(Channel.UNLIMITED)
         return entryId
@@ -249,6 +308,7 @@ class AppNavigator(
         if (popped) {
             removed?.let { removedEntry ->
                 targetedResults.remove(removedEntry.id)?.close()
+                reuseIntents.remove(removedEntry.id)?.close()
                 refreshHandlers.remove(removedEntry.id)
             }
             removed?.resultKey?.let { resultKey ->

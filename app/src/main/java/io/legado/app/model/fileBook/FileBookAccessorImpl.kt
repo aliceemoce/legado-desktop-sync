@@ -1,8 +1,13 @@
 package io.legado.app.model.fileBook
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
 import android.provider.DocumentsContract
 import androidx.core.net.toUri
+import androidx.documentfile.provider.DocumentFile
 import io.legado.app.App
 import io.legado.app.constant.AppPattern
 import io.legado.app.constant.BookType
@@ -17,6 +22,7 @@ import io.legado.app.help.book.LocalBookLocators
 import io.legado.app.help.book.addType
 import io.legado.app.help.book.getArchiveUri
 import io.legado.app.help.book.getRemoteUrl
+import io.legado.app.help.writeBytesAtomically
 import io.legado.app.help.book.isEpub
 import io.legado.app.help.book.isImage
 import io.legado.app.help.book.isLocal
@@ -38,15 +44,20 @@ import io.legado.app.utils.atomicWriteTempPath
 import io.legado.app.utils.createFileIfNotExist
 import io.legado.app.utils.delete
 import io.legado.app.utils.externalFiles
+import io.legado.app.utils.find
 import io.legado.app.utils.getFile
+import io.legado.app.utils.ignoreError
 import io.legado.app.utils.inputStream
 import io.legado.app.utils.isContentScheme
+import io.legado.app.utils.list
+import io.legado.app.utils.openInputStream
 import io.legado.app.utils.openOutputStream
 import io.legado.app.utils.parseToUri
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runBlocking
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileNotFoundException
@@ -162,6 +173,80 @@ object FileBookAccessorImpl : FileBookAccessor {
         }
     }
 
+    /**
+     * 目录书章节遍历: 列 SAF 目录一级子项。
+     *
+     * 根是用户选的树 URI, 子目录是 `buildDocumentUriUsingTree` 给出的文档 URI; 两者都能用
+     * `getDocumentId + buildChildDocumentsUriUsingTree` 继续列举 (见 `FileDocIo.list`)。
+     */
+    override fun listDirChildren(dirRef: String): List<DirEntry>? {
+        val doc = dirDoc(dirRef) ?: return null
+        if (!doc.isDir) return null
+        return doc.list()?.map { child ->
+            DirEntry(
+                name = child.name,
+                isDir = child.isDir,
+                ref = child.uri.toString(),
+                size = child.size,
+                lastModified = child.lastModified,
+            )
+        }
+    }
+
+    /** 目录显示名取目录自身的 display name (document id 对客户端不透明, 不得拆段作目录名)。 */
+    override fun dirDisplayName(dirRef: String): String? =
+        dirDoc(dirRef)?.name?.takeIf { it.isNotBlank() }
+
+    override fun openLocalFileRef(ref: String): InputStream? =
+        FileDoc.fromUri(ref.toUri(), false).openInputStream().getOrNull()
+
+    /**
+     * 同目录侧车 (如 .lrc): SAF 侧按官方文档路径取父目录再列同级; 普通路径直接拼同级文件名。
+     *
+     * 单文档选出的引用不在任何树内, 官方路径接口给不出父目录, 返回 null (不拆 document id 伪造父 URI)。
+     */
+    override fun findSidecarRef(mediaRef: String, suffix: String): String? {
+        val uri = mediaRef.toUri()
+        if (!uri.isContentScheme()) {
+            val media = File(uri.path ?: return null)
+            val sibling = File(
+                media.parentFile ?: return null,
+                "${media.nameWithoutExtension}.$suffix",
+            )
+            return sibling.takeIf { it.isFile }?.let { Uri.fromFile(it).toString() }
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null
+        val pathIds = try {
+            DocumentsContract.findDocumentPath(App.instance.contentResolver, uri)?.path
+        } catch (_: FileNotFoundException) {
+            return null
+        } ?: return null
+        if (pathIds.size < 2) return null
+        val parentId = pathIds[pathIds.size - 2]
+        val parentUri = DocumentsContract.buildDocumentUriUsingTree(uri, parentId)
+        // 目标名取 display name (COLUMN_DISPLAY_NAME); document id 只用于构建文档 URI
+        val mediaName = FileDoc.fromUri(uri, false).name.takeIf { it.isNotBlank() } ?: return null
+        val targetName = "${mediaName.substringBeforeLast('.')}.$suffix"
+        val siblings = runCatching {
+            dirDoc(parentUri.toString())?.list()
+        }.getOrNull() ?: return null
+        return siblings.firstOrNull { !it.isDir && it.name.equals(targetName, ignoreCase = true) }
+            ?.uri?.toString()
+    }
+
+    /**
+     * 目录引用 → FileDoc: 树 URI 走 [FileDoc.fromDir] (AndroidX 只认树根);
+     * `.../document/<id>` 子目录必须按单文档打开并保留自身 document id 与真实目录标志,
+     * 否则会退回树根、列成根目录内容。
+     */
+    private fun dirDoc(dirRef: String): FileDoc? {
+        val uri = dirRef.toUri()
+        if (uri.isContentScheme() && uri.pathSegments.any { it == "document" }) {
+            return DocumentFile.fromSingleUri(App.instance, uri)?.let { FileDoc.fromDocumentFile(it) }
+        }
+        return FileDoc.fromDir(uri)
+    }
+
     /** 导入压缩包内的书籍 (原 `FileBook.importFromArchive`)。Uri 传 String 形式。 */
     override fun importFromArchive(
         archiveFileUri: String,
@@ -174,6 +259,22 @@ object FileBookAccessorImpl : FileBookAccessor {
         saveFileName: String?,
         parent: kotlinx.coroutines.Job?,
         filter: ((String) -> Boolean)?,
+    ): List<Book> = importFromArchive(archiveFileUri, saveFileName, parent, filter, null)
+
+    /**
+     * 带逐条写盘钩子的归档导入 (仅本地导入传钩子; 重新解包恢复走四参重载, hook=null)。
+     *
+     * SAF 的 `saveBookFile` 用 `findFile(name) ?: createFile(name)` 决定目标, 目标 doc 在包内第一条
+     * 落盘前尚不存在, filter 阶段取不到它的 Content URI。这里在每条保存前把保存 API 同一规则解析到的
+     * 目标引用交给钩子, 保存后把实际返回的引用也交给钩子 —— 同一请求内第二条落到同一目标时, 钩子
+     * 能在覆盖之前拒绝, 不依赖"前一条是否已落库"的时机。
+     */
+    override fun importFromArchive(
+        archiveFileUri: String,
+        saveFileName: String?,
+        parent: kotlinx.coroutines.Job?,
+        filter: ((String) -> Boolean)?,
+        hook: FileBookAccessor.ArchiveSaveHook?,
     ): List<Book> {
         val archiveFileDoc = FileDoc.fromUri(archiveFileUri.toUri(), false)
         val workPath = ArchiveUtils.TEMP_PATH + "/filebook-" + java.util.UUID.randomUUID()
@@ -184,17 +285,26 @@ object FileBookAccessorImpl : FileBookAccessor {
         }
         return files.map {
             parent?.ensureActive()
-            saveBookFile(FileInputStream(it), saveFileName ?: it.name, parent).let { uriStr ->
-                importLocalFile(uriStr, parent).apply {
-                    //附加压缩包名称 以便解压文件被删后再解压
-                    origin = "${BookType.localTag}::${archiveFileDoc.name}"
-                    addType(BookType.archive)
-                    save()
+            val targetName = saveFileName ?: it.name
+            val savedRef = if (hook == null) {
+                saveBookFile(FileInputStream(it), targetName, parent)
+            } else {
+                // 写前: 保存 API 同一树根/同名解析得到的实际目标 (将新建时为 null)
+                hook.beforeSave(targetName, bookFileRef(targetName))
+                // 写后: 实际返回的存储引用交给钩子做请求内目标跟踪
+                saveBookFile(FileInputStream(it), targetName, parent).also { savedUri ->
+                    hook.afterSave(targetName, savedUri)
                 }
+            }
+            importLocalFile(savedRef, parent).apply {
+                //附加压缩包名称 以便解压文件被删后再解压
+                origin = "${BookType.localTag}::${archiveFileDoc.name}"
+                addType(BookType.archive)
+                save()
             }
         }
         } finally {
-            runCatching { File(workPath).deleteRecursively() }
+            ignoreError { File(workPath).deleteRecursively() }
         }
     }
 
@@ -236,7 +346,7 @@ object FileBookAccessorImpl : FileBookAccessor {
      * 源文件本就不在时删除意图已达成, 不抛。
      */
     override fun deleteBook(book: Book, deleteOriginal: Boolean) {
-        kotlin.runCatching {
+        ignoreError {
             BookHelp.clearCache(book)
             if (!book.coverUrl.isNullOrEmpty()) {
                 FileUtils.delete(book.coverUrl!!)
@@ -466,8 +576,35 @@ object FileBookAccessorImpl : FileBookAccessor {
             webDav.downloadTo(tempFile.absolutePath, true)
             return saveBookFile(tempFile.inputStream(), fileName, currentCoroutineContext()[Job])
         } finally {
-            kotlin.runCatching { tempFile.delete() }
+            ignoreError { tempFile.delete() }
         }
+    }
+
+    /**
+     * 保存文件名 → 现有/可预测书籍引用 (写前判重用, 不创建、不截断文件)。
+     * 非 SAF 的目标路径可直接拼出; SAF 只有"确定没有同名文档"才返回 null (调用方改用落盘文件名的
+     * name+author 键预检)。查找/权限/Provider 异常原样上抛, 不折叠成 null —— 否则写前判重的
+     * bookUrl 键会被绕过, 落盘可能先覆盖已上架书籍的目标。
+     */
+    override fun bookFileRef(fileName: String): String? {
+        val treeUri = AppConfig.defaultBookTreeUri?.toUri() ?: return null
+        if (!treeUri.isContentScheme()) {
+            return Uri.fromFile(File(treeUri.path!!).getFile(fileName)).toString()
+        }
+        // 只查树根一级, 与 saveBookFile 的 createFileIfNotExist 查找范围一致;
+        // 查询异常 (权限/Provider) 由 list 原样上抛, 不在这里吞掉
+        return FileDoc.fromDir(treeUri).find(fileName)?.uri?.toString()
+    }
+
+    /**
+     * SAF: 同一文档的 tree/非 tree content URI 归一到 authority + documentId (其它引用原样)。
+     * 保存返回的 URI 形态由 Provider 决定 (`/document/<id>`), 查找构造的是
+     * `/tree/<treeId>/document/<id>`, 两者字符串不同但 `getDocumentId` 一致。
+     */
+    override fun bookRefIdentity(ref: String): String {
+        val uri = ref.toUri()
+        if (!uri.isContentScheme()) return ref
+        return "${uri.authority}#${DocumentsContract.getDocumentId(uri)}"
     }
 
     /** 获取封面缓存路径 (原 `FileBook.getCoverPath`)。 */
@@ -477,6 +614,60 @@ object FileBookAccessorImpl : FileBookAccessor {
             "covers",
             "${MD5Utils.md5Encode16(bookUrl)}.jpg"
         )
+
+    /**
+     * 媒体封面: 内嵌封面优先, 无内嵌时视频取首帧 (音频无内嵌则无封面)。
+     * 取到图直接压成 JPEG 写入封面缓存, 封面目录不存在时先建。
+     */
+    override fun extractMediaCover(fileRef: String, destPath: String): Boolean {
+        val uri = fileRef.toUri()
+        return extractCover(destPath) { retriever ->
+            if (uri.isContentScheme()) {
+                retriever.setDataSource(App.instance, uri)
+            } else {
+                retriever.setDataSource(uri.path!!)
+            }
+        }
+    }
+
+    /**
+     * 远端媒体封面: 平台读取器直接吃"URL + 请求头", 按需区间拉取 (视频取首帧只需头部与帧数据)。
+     * 各平台 SDK 对 URL 入口的支持差异见 [FileBookAccessor.extractRemoteMediaCover]。
+     */
+    override fun extractRemoteMediaCover(
+        url: String,
+        headers: Map<String, String>,
+        destPath: String,
+    ): Boolean = extractCover(destPath) { retriever ->
+        retriever.setDataSource(url, headers)
+    }
+
+    /**
+     * 内嵌封面优先, 无内嵌时视频取首帧 (音频没有视频轨, 首帧为 null); 取到图压成 JPEG 写入封面缓存。
+     */
+    private fun extractCover(
+        destPath: String,
+        setup: (MediaMetadataRetriever) -> Unit,
+    ): Boolean {
+        val retriever = MediaMetadataRetriever()
+        var bitmap: Bitmap? = null
+        return try {
+            setup(retriever)
+            // 内嵌封面解码失败 (= 该容器没有可解码封面) 时回落首帧
+            bitmap = retriever.embeddedPicture?.let {
+                BitmapFactory.decodeByteArray(it, 0, it.size)
+            } ?: retriever.frameAtTime
+            val decoded = bitmap ?: return false
+            val jpeg = ByteArrayOutputStream()
+            decoded.compress(Bitmap.CompressFormat.JPEG, 90, jpeg)
+            writeBytesAtomically(destPath, jpeg.toByteArray())
+        } catch (e: Exception) {
+            false
+        } finally {
+            ignoreError { retriever.release() }
+            bitmap?.recycle()
+        }
+    }
 
     /** 从文件名分析书名与作者 (原 `FileBook.analyzeNameAuthor`, 纯逻辑已下沉 [BookNameAuthorAnalyzer])。 */
     override fun analyzeNameAuthor(fileName: String): Pair<String, String> =

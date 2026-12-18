@@ -3,9 +3,11 @@ package io.legado.desktop.model.fileBook
 import io.legado.app.constant.BookType
 import io.legado.app.constant.PreferKey
 import io.legado.app.data.AppDbProviders
+import io.legado.app.utils.ignoreError
 import io.legado.app.data.entities.BaseSource
 import io.legado.app.data.entities.Book
 import io.legado.app.exception.NoStackTraceException
+import io.legado.app.help.archive.ZipArchiveCodec
 import io.legado.app.help.book.BookStorageProviders
 import io.legado.app.help.book.LocalBookLocators
 import io.legado.app.help.book.addType
@@ -30,8 +32,10 @@ import io.legado.app.help.i18n.appString
 import io.legado.app.lib.webdav.WebDav
 import io.legado.app.model.analyzeRule.AnalyzeUrlCore
 import io.legado.app.model.fileBook.BaseFileBook
+import io.legado.app.model.fileBook.BitmapProviders
 import io.legado.app.model.fileBook.BookNameAuthorAnalyzer
 import io.legado.app.model.fileBook.CbzFile
+import io.legado.app.model.fileBook.DirEntry
 import io.legado.app.model.fileBook.EpubFile
 import io.legado.app.model.fileBook.FileBook
 import io.legado.app.model.fileBook.FileBookAccessor
@@ -53,18 +57,7 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.file.Paths
 import java.util.Locale
-
-/**
- * 压缩包解压能力三件套 (校验格式/解压/列条目)。
- *
- * :desktop 以 DesktopArchiveCodec (commons-compress + junrar) 实现; 未注入时,
- * 相关操作显式报错 —— 保证 txt/epub/cbz 基础导入链路不背重依赖。
- */
-interface DesktopArchiveSupport {
-    fun checkArchive(name: String)
-    fun unArchive(archiveFile: File, destDir: File, filter: ((String) -> Boolean)?): List<File>
-    fun getFilesName(archiveFile: File, filter: ((String) -> Boolean)?): List<String>
-}
+import org.jaudiotagger.audio.AudioFileIO
 
 /**
  * 桌面端 [FileBookAccessor] 最小化实现。
@@ -76,9 +69,7 @@ interface DesktopArchiveSupport {
  * 需注册本最小化实现。
  *
  * # 与 app 端行为差异
- * - 压缩包: 无 native libarchive, 走 [DesktopArchiveSupport] 注入实现 (:desktop 为
- *   DesktopArchiveCodec, commons-compress + junrar); 7z 的 BCJ2 编码不支持
- *   (commons-compress 限制), 其余格式对齐。未注入 DesktopArchiveSupport → 压缩包导入/解压显式报错
+ * - ZIP 导入、解压和列举使用共享 [ZipArchiveCodec]。
  * - PDF: 注入 [BaseFileBook] 处理器 (:desktop 传共享 PdfFileShared 骨架, 渲染后端
  *   DesktopPdfRenderPort 经 PdfRenderProviders 注册) 替代。未注入 pdfHandler → PDF 书读取显式报错
  * - 文件保存: 落用户在"书籍保存位置"选定的目录 (与 Android 端 `defaultBookTreeUri` 同语义;
@@ -88,8 +79,6 @@ interface DesktopArchiveSupport {
  * 模式参考 [io.legado.desktop.help.book.DesktopBookHelpAccessor]。
  */
 class DesktopFileBookAccessor(
-    /** 压缩包解压能力; null = 不支持 (未注入, commons-compress/junrar 重依赖留 :desktop) */
-    private val archiveSupport: DesktopArchiveSupport? = null,
     /** PDF 书处理器 ([BaseFileBook], :desktop 传共享 PdfFileShared); null = 不支持 */
     private val pdfHandler: BaseFileBook? = null,
 ) : FileBookAccessor {
@@ -115,6 +104,22 @@ class DesktopFileBookAccessor(
     override fun getCoverPath(bookUrl: String): String =
         "$OLD_COVERS_REF_SEGMENT/${MD5Utils.md5Encode16(bookUrl)}.jpg"
 
+    /**
+     * 音频内嵌封面 (标签库); 视频帧不在导入时取 (播放引擎的帧提取依赖播放页渲染后端),
+     * 桌面视频书暂无封面来源。取不到图返回 false, 界面回落默认封面。
+     */
+    override fun extractMediaCover(fileRef: String, destPath: String): Boolean {
+        val media = resolveLocalBookFile(fileRef)
+        return runCatching {
+            val artwork = AudioFileIO.read(media).tag?.firstArtwork
+                ?: return@runCatching false
+            val bytes = artwork.binaryData ?: return@runCatching false
+            BitmapProviders.get().decodeStreamAndCompressToJpeg(
+                bytes.inputStream(), File(destPath), 90,
+            )
+        }.getOrDefault(false)
+    }
+
     override fun getHandler(book: Book): BaseFileBook {
         // 分派逻辑对齐 app 端 FileBookAccessorImpl.getHandler (PDF 书 → 共享 PdfFileShared 骨架)
         val originName = book.originName.lowercase(Locale.getDefault())
@@ -125,6 +130,39 @@ class DesktopFileBookAccessor(
             book.isLocal && (originName.endsWith(".cbz") || originName.endsWith(".zip") && book.isImage) -> CbzFile
             else -> TextFile
         }
+    }
+
+    /**
+     * 目录书章节遍历: 列本地目录一级子项。
+     *
+     * 目录引用可能是裸路径或 `file:` URI (子目录引用由本方法给出), 统一经
+     * [resolveLocalBookFile] 解析; 子项引用用 `File.toURI()` 给出, 播放器/图片读取可直接用。
+     */
+    override fun listDirChildren(dirRef: String): List<DirEntry>? {
+        val dir = resolveLocalBookFile(dirRef)
+        if (!dir.isDirectory) return null
+        return dir.listFiles()?.map { child ->
+            DirEntry(
+                name = child.name,
+                isDir = child.isDirectory,
+                ref = child.toURI().toString(),
+                size = if (child.isDirectory) 0L else child.length(),
+                lastModified = child.lastModified(),
+            )
+        }
+    }
+
+    override fun openLocalFileRef(ref: String): InputStream? =
+        runCatching { resolveLocalBookFile(ref).inputStream() }.getOrNull()
+
+    /** Windows 路径用 `\\` 分隔, 默认按 `/` 取末段会把整条路径当书名。 */
+    override fun dirDisplayName(dirRef: String): String? =
+        resolveLocalBookFile(dirRef).name.takeIf { it.isNotBlank() }
+
+    override fun findSidecarRef(mediaRef: String, suffix: String): String? {
+        val media = resolveLocalBookFile(mediaRef)
+        val sibling = File(media.parentFile ?: return null, "${media.nameWithoutExtension}.$suffix")
+        return sibling.takeIf { it.isFile }?.toURI()?.toString()
     }
 
     /**
@@ -204,8 +242,7 @@ class DesktopFileBookAccessor(
             archiveTempFolderName + "/req-" + java.util.UUID.randomUUID(),
         )
         try {
-        // 对齐 app 端 ArchiveUtils.deCompress: 按 filter 过滤条目, 解到目标目录, 返回文件列表
-        val files = deCompress(archiveFile, workDir, filter)
+        val files = ZipArchiveCodec.unArchive(archiveFile, workDir, filter)
         if (files.isEmpty()) {
             throw NoStackTraceException(appString(AppStringKey.unsupport_archivefile_entry))
         }
@@ -227,34 +264,15 @@ class DesktopFileBookAccessor(
         }
         return result
         } finally {
-            runCatching { workDir.deleteRecursively() }
+            ignoreError { workDir.deleteRecursively() }
         }
-    }
-
-    /**
-     * 解压到每请求独占目录并返回解出的文件。
-     *
-     * 对齐 app 端 `ArchiveUtils.deCompress` + `LibArchiveUtils.unArchive` 语义
-     * (md5(uri) 命名工作目录 / 路径穿越校验 / filter 过滤条目), 底层换
-     * [DesktopArchiveCodec] (commons-compress + junrar) 替代 native libarchive。
-     */
-    private fun deCompress(
-        archiveFile: File,
-        destDir: File,
-        filter: ((String) -> Boolean)?
-    ): List<File> {
-        val codec = archiveSupport
-            ?: throw UnsupportedOperationException("压缩包解压需注入 archiveSupport (commons-compress/junrar 留 :desktop), 未注入即不支持")
-        codec.checkArchive(archiveFile.name)
-        destDir.mkdirs()
-        return codec.unArchive(archiveFile, destDir, filter)
     }
 
     /**
      * 导入本地文件 (原 `FileBook.importLocalFile(FileDoc)`)。
      *
      * 判型 / 构造 Book / 落库在 [FileBookLocalImportShared] (四端唯一一份), 此处只取平台文件信息。
-     * 压缩包判据仍用本端解包能力 ([getArchiveFilesName], 解包器未注入时由其报错)。
+     * ZIP 内书籍判定复用 [getArchiveFilesName]。
      */
     override fun importLocalFile(uriStr: String): Book = importLocalFile(uriStr, null)
 
@@ -277,26 +295,18 @@ class DesktopFileBookAccessor(
         )
     }
 
-    /**
-     * 遍历压缩包获取条目名 (读取失败返回空列表)。
-     *
-     * 注: app 端 `LibArchiveUtils.getFilesName` 在 filter 为 null 时恒返回空列表
-     * (`filter != null && filter(name)`), 桌面端保持"无 filter 即全量"的既有行为,
-     * 否则 [importLocalFile] 的压缩包内选书会失效。
-     */
+    /** 列出全部非目录条目供导入选书；后缀不支持抛异常，读取失败返回空列表。 */
     private fun getArchiveFilesName(archiveFile: File): List<String> {
-        val codec = archiveSupport
-            ?: throw UnsupportedOperationException("压缩包解压需注入 archiveSupport (commons-compress/junrar 留 :desktop), 未注入即不支持")
-        codec.checkArchive(archiveFile.name)
+        ZipArchiveCodec.checkArchive(archiveFile.name)
         return runCatching {
-            codec.getFilesName(archiveFile, null)
+            ZipArchiveCodec.getFilesName(archiveFile)
         }.getOrElse { emptyList() }
     }
 
     override fun deleteBook(book: Book, deleteOriginal: Boolean) {
         // 对齐 app 端 FileBook.deleteBook: 章节缓存与封面在应用私有区, 删不掉不影响用户的源文件,
         // 尽力而为即可; 源文件删不掉则抛出原因 (见 deleteSourceFile), 由上层如实提示。
-        runCatching {
+        ignoreError {
             BookStorageProviders.get().clearCache(book)
             if (!book.coverUrl.isNullOrEmpty()) {
                 FileUtilsBase.delete(desktopResolveStoredRef(book.coverUrl!!).absolutePath)
@@ -432,6 +442,11 @@ class DesktopFileBookAccessor(
     /** 保存引用 → bookUrl 存储引用 (桌面保存返回值已是存储引用, 恒等)。 */
     override fun normalizeBookRef(uriStr: String): String = uriStr
 
+    /** 保存文件名 → 确定性落点引用 (写前判重; 目录不可用时返回 null, 由实际保存报目录错误)。 */
+    override fun bookFileRef(fileName: String): String? = runCatching {
+        desktopStoredLocalRef(File(bookSaveDir(), fileName))
+    }.getOrNull()
+
     override fun analyzeNameAuthor(fileName: String): Pair<String, String> {
         // 纯逻辑走下沉的 BookNameAuthorAnalyzer; app 端 AppConfig.bookImportFileName 是
         // Android 扩展, 桌面端读同一 PreferKey (DesktopPreferenceProvider)
@@ -455,13 +470,10 @@ fun resolveLocalBookFile(bookUrl: String): File = desktopResolveStoredRef(bookUr
  * 桌面端启动早期注册 [FileBookProviders]。
  *
  * 调用时机: 桌面端 `main()` 中 (GUI 与命令行模式共用), 在任何 EpubFile / FileBook 调用之前。
- * 压缩/PDF 能力由调用方注入 (:desktop 传全量, 传 null 表示该能力不可用)。
+ * PDF 能力由调用方注入，传 null 表示该能力不可用。
  *
  * 模式参考 [io.legado.desktop.help.book.DesktopBookHelpAccessor] 的注册方式。
  */
-fun registerDesktopFileBookAccessor(
-    archiveSupport: DesktopArchiveSupport?,
-    pdfHandler: BaseFileBook?,
-) {
-    FileBookProviders.register(DesktopFileBookAccessor(archiveSupport, pdfHandler))
+fun registerDesktopFileBookAccessor(pdfHandler: BaseFileBook?) {
+    FileBookProviders.register(DesktopFileBookAccessor(pdfHandler))
 }

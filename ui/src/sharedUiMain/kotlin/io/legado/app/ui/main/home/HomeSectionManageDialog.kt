@@ -22,12 +22,12 @@ import io.legado.app.utils.postEvent
 import legado.ui.generated.resources.Res
 import legado.ui.generated.resources.delete
 import legado.ui.generated.resources.home_add_section
-import legado.ui.generated.resources.home_manage_empty
 import legado.ui.generated.resources.home_manage_for_tab
 import legado.ui.generated.resources.home_style_cover_row
 import legado.ui.generated.resources.home_style_four_row
 import legado.ui.generated.resources.home_style_infinite_grid
 import legado.ui.generated.resources.home_style_rank_list
+import legado.ui.generated.resources.home_tab_empty
 import legado.ui.generated.resources.ic_add
 import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.compose.resources.stringResource
@@ -48,7 +48,7 @@ fun HomeSectionManageDialog(
     var sections by remember(tabTitle) {
         mutableStateOf(HomeTabHelpShared.getSections(tabTitle))
     }
-    // 点 item 编辑该展示项; addingSection 表示新增 (原 HomeSectionEditDialog.newInstance)
+    // 点 item 编辑该展示项; addingSection 进入添加栏目流程
     var editingSection by remember { mutableStateOf<HomeSection?>(null) }
     var addingSection by remember { mutableStateOf(false) }
 
@@ -100,7 +100,7 @@ fun HomeSectionManageDialog(
             onMove = { from, to ->
                 sections = sections.toMutableList().apply { add(to, removeAt(from)) }
             },
-            emptyText = stringResource(Res.string.home_manage_empty),
+            emptyText = stringResource(Res.string.home_tab_empty),
         ) { item ->
             HomeManageItem(
                 title = item.title,
@@ -126,14 +126,17 @@ fun HomeSectionManageDialog(
         }
     }
 
-    if (addingSection || editingSection != null) {
+    if (addingSection) {
+        HomeSectionAddDialog(
+            tabTitle = tabTitle,
+            onDismiss = { addingSection = false },
+        )
+    }
+    editingSection?.let { section ->
         HomeSectionEditDialog(
             tabTitle = tabTitle,
-            editing = editingSection,
-            onDismiss = {
-                addingSection = false
-                editingSection = null
-            },
+            editing = section,
+            onDismiss = { editingSection = null },
         )
     }
 }

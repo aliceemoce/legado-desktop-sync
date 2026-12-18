@@ -12,7 +12,8 @@ import legado.ui.generated.resources.add_to_text_context_menu_s
 import legado.ui.generated.resources.add_to_text_context_menu_t
 import legado.ui.generated.resources.audio_play_wake_lock
 import legado.ui.generated.resources.auto_check_update
-import legado.ui.generated.resources.bitmap_cache_size
+import legado.ui.generated.resources.auto_pip_summary
+import legado.ui.generated.resources.auto_pip_title
 import legado.ui.generated.resources.book_info_delete_alert_summary
 import legado.ui.generated.resources.book_info_delete_alert_title
 import legado.ui.generated.resources.book_tree_uri_t
@@ -27,6 +28,8 @@ import legado.ui.generated.resources.click_book_open_read_summary
 import legado.ui.generated.resources.custom_page_key
 import legado.ui.generated.resources.default_app_variant
 import legado.ui.generated.resources.default_app_variant_value
+import legado.ui.generated.resources.default_concurrent_rate
+import legado.ui.generated.resources.default_concurrent_rate_s
 import legado.ui.generated.resources.default_home_page
 import legado.ui.generated.resources.default_home_page_value
 import legado.ui.generated.resources.direct_link_upload_rule
@@ -35,8 +38,6 @@ import legado.ui.generated.resources.ignore_audio_focus_summary
 import legado.ui.generated.resources.ignore_audio_focus_title
 import legado.ui.generated.resources.language
 import legado.ui.generated.resources.language_value
-import legado.ui.generated.resources.media_button_on_exit_summary
-import legado.ui.generated.resources.media_button_on_exit_title
 import legado.ui.generated.resources.pre_download
 import legado.ui.generated.resources.predictive_back_summary
 import legado.ui.generated.resources.predictive_back_title
@@ -83,7 +84,6 @@ import org.jetbrains.compose.resources.stringResource
 fun OtherConfigScreen(
     userAgentSummary: String,
     bookTreeUriSummary: String,
-    bitmapCacheSummary: String,
     preDownloadSummary: String,
     webPortSummary: String,
     threadCountSummary: String,
@@ -91,18 +91,20 @@ fun OtherConfigScreen(
     onUserAgent: () -> Unit,
     onBookTreeUri: () -> Unit,
     onUploadRule: () -> Unit,
-    onBitmapCacheSize: () -> Unit,
     onPreDownloadNum: () -> Unit,
     onWebPort: () -> Unit,
     onCleanCache: () -> Unit,
     onClearWebViewData: () -> Unit,
     onShrinkDatabase: () -> Unit,
     onThreadCount: () -> Unit,
+    onDefaultConcurrentRate: () -> Unit,
     onCustomPageKey: () -> Unit,
     /** 唤醒锁两项是否显示 (仅 Android 真持锁; 对照 PlatformCapabilities.wakeLockSupported) */
     showWakeLock: Boolean = false,
     /** Cronet 开关是否显示 (仅 Android 注册了 CronetProvider) */
     showCronet: Boolean = false,
+    /** 自动视频 PiP 开关是否显示 (Android 12+ 且设备支持 PiP) */
+    showAutoPip: Boolean = false,
     /** 预测式返回开关是否显示 (仅 Android 接了跟手通道) */
     showPredictiveBack: Boolean = false,
     /** 语言条目是否显示 (Android/desktop 能切, iOS/鸿蒙未接入) */
@@ -151,12 +153,11 @@ fun OtherConfigScreen(
     val titleUploadRule = stringResource(Res.string.direct_link_upload_rule)
     val summaryUploadRule = stringResource(Res.string.direct_link_upload_rule_summary)
     val summaryCronet = stringResource(Res.string.pref_cronet_summary)
-    val titleBitmapCache = stringResource(Res.string.bitmap_cache_size)
+    val titleAutoPip = stringResource(Res.string.auto_pip_title)
+    val summaryAutoPip = stringResource(Res.string.auto_pip_summary)
     val titlePreDownload = stringResource(Res.string.pre_download)
     val titleReplaceEnable = stringResource(Res.string.replace_enable_default_t)
     val summaryReplaceEnable = stringResource(Res.string.replace_enable_default_s)
-    val titleMediaButtonExit = stringResource(Res.string.media_button_on_exit_title)
-    val summaryMediaButtonExit = stringResource(Res.string.media_button_on_exit_summary)
     val titleReadAloudMediaButton = stringResource(Res.string.read_aloud_by_media_button_title)
     val summaryReadAloudMediaButton = stringResource(Res.string.read_aloud_by_media_button_summary)
     val titleIgnoreAudioFocus = stringResource(Res.string.ignore_audio_focus_title)
@@ -178,6 +179,8 @@ fun OtherConfigScreen(
     val titleCloseToTray = stringResource(Res.string.close_to_tray_title)
     val summaryCloseToTray = stringResource(Res.string.close_to_tray_summary)
     val titleThreadCount = stringResource(Res.string.threads_num_title)
+    val titleDefaultConcurrentRate = stringResource(Res.string.default_concurrent_rate)
+    val summaryDefaultConcurrentRate = stringResource(Res.string.default_concurrent_rate_s)
     val titleProcessText = stringResource(Res.string.add_to_text_context_menu_t)
     val summaryProcessText = stringResource(Res.string.add_to_text_context_menu_s)
     val titleRecordLog = stringResource(Res.string.record_log)
@@ -283,11 +286,6 @@ fun OtherConfigScreen(
                 )
             }
             preference(
-                title = titleBitmapCache,
-                summary = bitmapCacheSummary,
-                onClick = onBitmapCacheSize,
-            )
-            preference(
                 title = titlePreDownload,
                 summary = preDownloadSummary,
                 onClick = onPreDownloadNum,
@@ -298,14 +296,8 @@ fun OtherConfigScreen(
                 summary = summaryReplaceEnable,
                 defaultValue = true,
             )
-            // 媒体按键两项: 只有 Android MediaButtonReceiver 读这两个 pref
+            // 媒体按键: 只有 Android MediaButtonReceiver 读这个 pref
             if (showMediaButton) {
-                switchPreference(
-                    prefKey = "mediaButtonOnExit",
-                    title = titleMediaButtonExit,
-                    summary = summaryMediaButtonExit,
-                    defaultValue = true,
-                )
                 switchPreference(
                     prefKey = PreferKey.readAloudByMediaButton,
                     title = titleReadAloudMediaButton,
@@ -320,6 +312,14 @@ fun OtherConfigScreen(
                     prefKey = PreferKey.ignoreAudioFocus,
                     title = titleIgnoreAudioFocus,
                     summary = summaryIgnoreAudioFocus,
+                    defaultValue = false,
+                )
+            }
+            if (showAutoPip) {
+                switchPreference(
+                    prefKey = PreferKey.autoPip,
+                    title = titleAutoPip,
+                    summary = summaryAutoPip,
                     defaultValue = false,
                 )
             }
@@ -349,7 +349,7 @@ fun OtherConfigScreen(
                 summary = summaryUpdateToVariant,
                 entries = variantEntries,
                 values = variantValues,
-                defaultValue = "default_version",
+                defaultValue = "official_version",
             )
             switchPreference(
                 prefKey = PreferKey.autoCheckUpdate,
@@ -380,6 +380,11 @@ fun OtherConfigScreen(
                 title = titleThreadCount,
                 summary = threadCountSummary,
                 onClick = onThreadCount,
+            )
+            preference(
+                title = titleDefaultConcurrentRate,
+                summary = summaryDefaultConcurrentRate,
+                onClick = onDefaultConcurrentRate,
             )
             // 文字操作菜单: 对应 Android PROCESS_TEXT activity-alias。
             // checked 读组件真实启用态而不是 pref (对照原版 onCreatePreferences 里
