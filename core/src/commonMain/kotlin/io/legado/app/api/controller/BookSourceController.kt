@@ -136,4 +136,30 @@ object BookSourceController {
             returnData.setErrorMsg("加载发现书籍失败: ${it.message}")
         }
     }
+
+    suspend fun searchBooks(parameters: Map<String, List<String>>): ReturnData {
+        val url = parameters["url"]?.firstOrNull()
+        val key = parameters["key"]?.firstOrNull()?.trim().orEmpty()
+        val page = parameters["page"]?.firstOrNull()?.toIntOrNull() ?: 1
+        val allowWebView = parameters["allowWebView"]?.firstOrNull()?.lowercase() != "false"
+        val returnData = ReturnData()
+        if (url.isNullOrEmpty() || key.isEmpty()) {
+            return returnData.setErrorMsg("参数url和key不能为空")
+        }
+        val bookSource = AppDbProviders.get().bookSourceDao.getBookSource(url)
+            ?: return returnData.setErrorMsg("未找到源，请检查书源地址")
+        return kotlin.runCatching {
+            val pageResult = WebBook.getBookListAwait(
+                bookSource = bookSource,
+                key = key,
+                page = page,
+                isSearch = true,
+                allowWebView = allowWebView,
+                pluginFilters = pluginFilterSessionOf(bookSource),
+            )
+            returnData.setData(pageResult.books)
+        }.getOrElse {
+            returnData.setErrorMsg("搜索书籍失败: ${it.message}")
+        }
+    }
 }

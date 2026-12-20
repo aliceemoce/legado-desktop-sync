@@ -72,6 +72,7 @@ object WebApi {
             "/getBookSourcesPart" -> BookSourceController.sourcesPart()
             "/getExploreKinds" -> BookSourceController.exploreKinds(parameters)
             "/getExploreBooks" -> BookSourceController.exploreBooks(parameters)
+            "/searchBook" -> BookSourceController.searchBooks(parameters)
             "/getBookshelf" -> BookController.getBooks(parameters)
             "/getGroups" -> BookController.groups()
             "/getChapterList" -> BookController.getChapterList(parameters)
