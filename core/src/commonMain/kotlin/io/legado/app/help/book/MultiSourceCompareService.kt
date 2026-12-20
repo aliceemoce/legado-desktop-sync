@@ -746,6 +746,8 @@ object MultiSourceCompareService {
                         norm.contains(hint) || hint.contains(norm)
                     }
                     if (fuzzy != null) return listOf(fuzzy to "title_fuzzy")
+                    // 指定了章节标题但该源目录没有这个标题时，不能退回序号取别的章节。
+                    return emptyList()
                 }
                 val idx = request.startChapterIndex.coerceIn(0, (chapters.size - 1).coerceAtLeast(0))
                 val fallback = chapters.getOrNull(idx) ?: return emptyList()
@@ -1130,7 +1132,7 @@ object MultiSourceCompareService {
                 if (request.scope == MultiSourceCompareScope.CHAPTER_RANGE) " ~ 第 ${request.endChapterIndex + 1} 章" else "" +
                 if (request.chapterTitleHint.isNotBlank()) " (标题提示: `${request.chapterTitleHint}`)" else "")
         }
-        sb.appendLine("- 搜索统计: 已扫描书源 `$searchedSources`, 搜索耗时 `${searchElapsedMs}ms`, 候选 `${reports.size}`, 成功 `${reports.count { it.status == "ok" }}`, 目录失效已禁用 `${reports.count { it.status == "toc_failed" }}`, 其他失败 `${reports.count { it.status != "ok" && it.status != "toc_failed" }}`")
+        sb.appendLine("- 搜索统计: 已扫描书源 `$searchedSources`, 搜索耗时 `${searchElapsedMs}ms`, 候选 `${reports.size}`, 正文非空 `${reports.count { it.status == "ok" }}`, 目录失效已禁用 `${reports.count { it.status == "toc_failed" }}`, 其他失败 `${reports.count { it.status != "ok" && it.status != "toc_failed" }}`")
         if (llmModelUsed != null) {
             sb.appendLine("- 本地模型核验: `$llmModelUsed`")
         }
