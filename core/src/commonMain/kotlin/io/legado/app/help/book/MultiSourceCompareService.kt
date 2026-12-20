@@ -272,10 +272,11 @@ object MultiSourceCompareService {
         )
 
         if (total > 0) {
-            val perSourceTimeoutMs = if (request.scope == MultiSourceCompareScope.FULL_BOOK) {
-                600_000L
-            } else {
+            val perSourceTimeoutMs = if (request.scope == MultiSourceCompareScope.SINGLE_CHAPTER) {
                 45_000L
+            } else {
+                // 多章 / 整本需按章节数逐章抓取，单源耗时远超单章 45s；否则超时会取消整个 flow 丢失全部报告。
+                600_000L
             }
             withContext(poolDispatcher) {
                 flow {
