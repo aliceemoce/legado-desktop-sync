@@ -461,6 +461,8 @@ object MultiSourceCompareService {
         val matchedLock = Mutex()
         val matchedByOrigin = LinkedHashMap<String, SearchBook>()
         val targetNormName = normalizeBookTitle(bookName)
+        val alternateQuery = bookName.replace(Regex("[\\s\\p{P}\\p{S}]+"), "")
+        val searchQueries = listOf(bookName, alternateQuery).filter { it.isNotBlank() }.distinct()
         val poolLimit = if (request.maxSources > 0) (request.maxSources * 3).coerceAtLeast(30) else 0
         val useWebView = if (totalSources > 20) request.allowWebViewInSearch else true
 
@@ -480,23 +482,36 @@ object MultiSourceCompareService {
             val job = launch(start = CoroutineStart.LAZY) {
                 textSources.asFlow().mapParallel(concurrency) { source ->
                     val found = try {
-                        withTimeoutOrNull(8_000L) {
-                            WebBook.getBookListAwait(
-                                bookSource = source,
-                                key = bookName,
-                                allowWebView = useWebView,
-                                filter = { fName, fAuthor ->
-                                    val normF = normalizeBookTitle(fName)
-                                    val titleMatch = normF == targetNormName ||
-                                        (author.isNotBlank() &&
-                                            fAuthor.contains(author, ignoreCase = true) &&
-                                            normF.contains(targetNormName))
-                                    titleMatch && (author.isBlank() ||
-                                        fAuthor.contains(author, ignoreCase = true) ||
-                                        fAuthor.isBlank())
-                                },
-                                pluginFilters = pluginFilterSessionOf(source),
-                            ).books
+                        withTimeoutOrNull(12_000L) {
+                            var collected = emptyList<SearchBook>()
+                            for (query in searchQueries) {
+                                val result = try {
+                                    WebBook.getBookListAwait(
+                                        bookSource = source,
+                                        key = query,
+                                        allowWebView = useWebView,
+                                        filter = { fName, fAuthor ->
+                                            val normF = normalizeBookTitle(fName)
+                                            val titleMatch = normF == targetNormName ||
+                                                normF.contains(targetNormName) ||
+                                                (normF.length >= 6 && targetNormName.contains(normF))
+                                            titleMatch && (author.isBlank() ||
+                                                fAuthor.contains(author, ignoreCase = true) ||
+                                                fAuthor.isBlank())
+                                        },
+                                        pluginFilters = pluginFilterSessionOf(source),
+                                    ).books
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (_: Throwable) {
+                                    emptyList()
+                                }
+                                if (result.isNotEmpty()) {
+                                    collected = result
+                                    break
+                                }
+                            }
+                            collected
                         }.orEmpty()
                     } catch (e: CancellationException) {
                         throw e
