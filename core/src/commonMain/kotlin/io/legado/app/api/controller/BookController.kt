@@ -603,6 +603,28 @@ object BookController {
         val allowWebView = parameters["allowWebView"]?.firstOrNull()?.lowercase() == "true"
         val llmUrl = parameters["llmUrl"]?.firstOrNull()?.trim().orEmpty()
         val llmModel = parameters["llmModel"]?.firstOrNull()?.trim().orEmpty()
+        // Optional direct shelf seed: validate a known book URL from one source without relying on
+        // that site's search page (e.g. phone bookshelf entries whose search endpoint is closed).
+        val seedSource = parameters["seedSource"]?.firstOrNull()?.trim().orEmpty()
+        val seedBookUrl = parameters["seedBookUrl"]?.firstOrNull()?.trim().orEmpty()
+        val seedTocUrl = parameters["seedTocUrl"]?.firstOrNull()?.trim().orEmpty()
+        val seedBookName = parameters["seedBookName"]?.firstOrNull()?.trim().orEmpty().ifEmpty { name }
+        val seedAuthor = parameters["seedAuthor"]?.firstOrNull()?.trim().orEmpty().ifEmpty { author }
+        val seedOriginName = parameters["seedOriginName"]?.firstOrNull()?.trim().orEmpty().ifEmpty { seedSource }
+        val seedCandidates = if (seedSource.isNotEmpty() && seedBookUrl.isNotEmpty()) {
+            listOf(
+                io.legado.app.data.entities.SearchBook(
+                    name = seedBookName,
+                    author = seedAuthor,
+                    bookUrl = seedBookUrl,
+                    tocUrl = seedTocUrl,
+                    origin = seedSource,
+                    originName = seedOriginName,
+                )
+            )
+        } else {
+            emptyList()
+        }
 
         return runCatching {
             val result = io.legado.app.help.book.MultiSourceCompareService.export(
@@ -618,7 +640,8 @@ object BookController {
                     allowWebViewInSearch = allowWebView,
                     llmBaseUrl = llmUrl,
                     llmModel = llmModel,
-                )
+                ),
+                candidates = seedCandidates,
             )
             returnData.setData(result)
         }.getOrElse {
