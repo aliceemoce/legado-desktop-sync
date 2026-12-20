@@ -483,7 +483,8 @@ object MultiSourceCompareService {
             val job = launch(start = CoroutineStart.LAZY) {
                 textSources.asFlow().mapParallel(concurrency) { source ->
                     val found = try {
-                        withTimeoutOrNull(12_000L) {
+                        // 全网从零搜索需覆盖慢速/移动网络与手机端同等等待时间；12s 会丢弃大量本可命中的源。
+                        withTimeoutOrNull(30_000L) {
                             var collected = emptyList<SearchBook>()
                             for (query in searchQueries) {
                                 val result = try {
@@ -503,7 +504,9 @@ object MultiSourceCompareService {
                                         pluginFilters = pluginFilterSessionOf(source),
                                     ).books
                                 } catch (e: CancellationException) {
-                                    throw e
+                                    // 单源HTTP/JS内部超时可能抛 CancellationException；仅外层任务真取消时才中止，不能吞掉该源计数。
+                                    currentCoroutineContext().ensureActive()
+                                    emptyList()
                                 } catch (_: Throwable) {
                                     emptyList()
                                 }
@@ -535,7 +538,9 @@ object MultiSourceCompareService {
                                         sb.copy(tocUrl = toc, author = sb.author.ifBlank { author })
                                     }
                                 } catch (e: CancellationException) {
-                                    throw e
+                                    // 单源HTTP/JS内部超时可能抛 CancellationException；仅外层任务真取消时才中止，不能吞掉该源计数。
+                                    currentCoroutineContext().ensureActive()
+                                    emptyList()
                                 } catch (_: Throwable) {
                                     emptyList()
                                 }
@@ -543,7 +548,8 @@ object MultiSourceCompareService {
                             collected
                         }.orEmpty()
                     } catch (e: CancellationException) {
-                        throw e
+                        currentCoroutineContext().ensureActive()
+                        emptyList()
                     } catch (_: Throwable) {
                         emptyList()
                     }
