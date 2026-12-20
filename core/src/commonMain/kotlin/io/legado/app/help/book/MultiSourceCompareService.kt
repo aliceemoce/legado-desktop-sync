@@ -512,6 +512,34 @@ object MultiSourceCompareService {
                                     break
                                 }
                             }
+                            // ax81(格格党) 站内搜索接口返回“管理员已关闭此功能”，改用同站作者页按作者发现作品；
+                            // 仍由桌面端从零请求站点页面并校验书名，不依赖手机书架书址。
+                            if (collected.isEmpty() && author.isNotBlank() && source.bookSourceUrl.contains("ax81.com", ignoreCase = true)) {
+                                val authorPageSource = source.copy(
+                                    searchUrl = "/author/{{key}}/",
+                                    ruleSearch = """{"bookList":"class.AIsectionTwo-content","name":"tag.p.0@tag.a@text","bookUrl":"tag.p.0@tag.a@href"}""",
+                                )
+                                collected = try {
+                                    WebBook.getBookListAwait(
+                                        bookSource = authorPageSource,
+                                        key = author,
+                                        allowWebView = false,
+                                        filter = { fName, _ ->
+                                            normalizeBookTitle(fName) == targetNormName
+                                        },
+                                        pluginFilters = pluginFilterSessionOf(authorPageSource),
+                                    ).books.map { sb ->
+                                        val toc = sb.tocUrl.ifBlank {
+                                            if (sb.bookUrl.contains("/ggd/")) sb.bookUrl.replace("/ggd/", "/indexlist/") else ""
+                                        }
+                                        sb.copy(tocUrl = toc, author = sb.author.ifBlank { author })
+                                    }
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (_: Throwable) {
+                                    emptyList()
+                                }
+                            }
                             collected
                         }.orEmpty()
                     } catch (e: CancellationException) {
