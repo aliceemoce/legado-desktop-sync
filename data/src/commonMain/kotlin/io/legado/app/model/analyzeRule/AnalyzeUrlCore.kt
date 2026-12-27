@@ -2,7 +2,6 @@ package io.legado.app.model.analyzeRule
 
 import io.legado.app.constant.AppConst
 import io.legado.app.constant.AppConst.UA_NAME
-import io.legado.app.constant.AppConst
 import io.legado.app.constant.AppConst.timeLimit
 import io.legado.app.constant.AppPattern
 import io.legado.app.constant.AppPattern.JS_PATTERN
