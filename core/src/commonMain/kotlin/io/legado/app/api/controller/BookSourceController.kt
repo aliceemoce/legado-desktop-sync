@@ -2,6 +2,7 @@ package io.legado.app.api.controller
 
 
 import io.legado.app.api.ReturnData
+import io.legado.app.constant.AppConst
 import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.BookSource
 import io.legado.app.help.source.SourceHelp
@@ -142,6 +143,10 @@ object BookSourceController {
         val key = parameters["key"]?.firstOrNull()?.trim().orEmpty()
         val page = parameters["page"]?.firstOrNull()?.toIntOrNull() ?: 1
         val allowWebView = parameters["allowWebView"]?.firstOrNull()?.lowercase() != "false"
+        // 可选单源操作预算 (毫秒): 不传保持默认 15s; 传 1..maxSourceOperationTimeLimit 放宽慢源等待
+        val callTimeout = parameters["timeout"]?.firstOrNull()?.toLongOrNull()
+            ?.takeIf { it > 0 }
+            ?.coerceAtMost(AppConst.maxSourceOperationTimeLimit)
         val returnData = ReturnData()
         if (url.isNullOrEmpty() || key.isEmpty()) {
             return returnData.setErrorMsg("参数url和key不能为空")
@@ -156,6 +161,7 @@ object BookSourceController {
                 isSearch = true,
                 allowWebView = allowWebView,
                 pluginFilters = pluginFilterSessionOf(bookSource),
+                callTimeout = callTimeout,
             )
             returnData.setData(pageResult.books)
         }.getOrElse {

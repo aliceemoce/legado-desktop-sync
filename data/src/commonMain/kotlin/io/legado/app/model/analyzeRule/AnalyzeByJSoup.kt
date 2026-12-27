@@ -123,6 +123,12 @@ class AnalyzeByJSoup(doc: Any) {
         if (sourceRule.isCss) {
             for (ruleStr in ruleStrS) {
                 val tempS = temp.select(ruleStr)
+                // Android Jsoup Element.select() includes the root element when it matches the
+                // selector; ksoup does not, so `a@a` on <a class="g"> returned empty and TOC rules
+                // like `.g@a` failed on desktop. Restore the include-self semantics for selectors.
+                if (tempS.isEmpty() && ruleStr.trim().equals(temp.tagName(), ignoreCase = true)) {
+                    tempS.add(temp)
+                }
                 elementsList.add(tempS)
                 if (tempS.isNotEmpty() && ruleAnalyzes.elementsType == "||") {
                     break
@@ -291,6 +297,12 @@ class AnalyzeByJSoup(doc: Any) {
                         else -> temp.select(beforeRule)
                     }
                 }
+            // Jsoup's Element.select() includes the root element when it matches the selector;
+            // ksoup excludes it. Rules such as `.BCsectionTwo-top-chapter > .g@a` rely on the
+            // root <a> being returned by `@a`, otherwise the desktop TOC list is empty.
+            if (elements.isEmpty() && beforeRule.trim().equals(temp.tagName(), ignoreCase = true)) {
+                elements = Elements(temp)
+            }
 
             val len = elements.size
             val lastIndexes = (indexDefault.size - 1).takeIf { it != -1 } ?: (indexes.size - 1)

@@ -2,6 +2,7 @@ package io.legado.app.model.analyzeRule
 
 import io.legado.app.constant.AppConst
 import io.legado.app.constant.AppConst.UA_NAME
+import io.legado.app.constant.AppConst
 import io.legado.app.constant.AppConst.timeLimit
 import io.legado.app.constant.AppPattern
 import io.legado.app.constant.AppPattern.JS_PATTERN
@@ -476,22 +477,35 @@ open class AnalyzeUrlCore(
         }
 
     /**
-     * 一次书源操作的总剩余预算: 显式 callTimeout 在 1..timeLimit 内则保留,
+     * 一次书源操作的总剩余预算: 显式 callTimeout 在 1..maxSourceOperationTimeLimit 内则保留,
      * 未设/0(不限)/超上限收口为 timeLimit (15s)。
      */
     private suspend fun <T> withSourceOperationTimeout(block: suspend () -> T): T =
-        withSourceRequestTimeout(callTimeout?.takeIf { it in 1..timeLimit } ?: timeLimit, block)
+        withSourceRequestTimeout(
+            callTimeout?.takeIf { it in 1..AppConst.maxSourceOperationTimeLimit } ?: timeLimit,
+            block
+        )
 
     private fun getClient(): KmpHttpClient {
         val client = OkHttpProxyClientProviders.get().getProxyClient(proxy)
         if (readTimeout == null && callTimeout == null) return client
         return client.newBuilder().apply {
-            // call 整体上限收口到书源操作上限 timeLimit; 显式 callTimeout 更短则保留
+            // call 整体上限收口到书源操作上限; 显式 callTimeout 更短则保留
             readTimeout?.let {
                 readTimeout(it.milliseconds)
                 callTimeout(timeLimit.milliseconds)
             }
-            callTimeout?.let { callTimeout(it.coerceAtMost(timeLimit).milliseconds) }
+            callTimeout?.let {
+                if (it > 0) {
+                    val budget = it.coerceAtMost(AppConst.maxSourceOperationTimeLimit)
+                    callTimeout(budget.milliseconds)
+                    // 基础 client 读超时固定 15s; 显式放宽总预算时读超时同步放宽,
+                    // 否则站点 15s 内不回包会先报读超时
+                    if (readTimeout == null) readTimeout(budget.milliseconds)
+                } else {
+                    callTimeout(0.milliseconds)
+                }
+            }
         }.build()
     }
 

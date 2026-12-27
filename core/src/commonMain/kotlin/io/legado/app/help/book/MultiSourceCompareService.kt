@@ -272,10 +272,11 @@ object MultiSourceCompareService {
         )
 
         if (total > 0) {
-            val perSourceTimeoutMs = if (request.scope == MultiSourceCompareScope.FULL_BOOK) {
-                600_000L
-            } else {
+            val perSourceTimeoutMs = if (request.scope == MultiSourceCompareScope.SINGLE_CHAPTER) {
                 45_000L
+            } else {
+                // 多章 / 整本需按章节数逐章抓取，单源耗时远超单章 45s；否则超时会取消整个 flow 丢失全部报告。
+                600_000L
             }
             withContext(poolDispatcher) {
                 flow {
@@ -482,7 +483,8 @@ object MultiSourceCompareService {
             val job = launch(start = CoroutineStart.LAZY) {
                 textSources.asFlow().mapParallel(concurrency) { source ->
                     val found = try {
-                        withTimeoutOrNull(12_000L) {
+                        // 全网从零搜索需覆盖慢速/移动网络与手机端同等等待时间；12s 会丢弃大量本可命中的源。
+                        withTimeoutOrNull(30_000L) {
                             var collected = emptyList<SearchBook>()
                             for (query in searchQueries) {
                                 val result = try {
@@ -502,7 +504,9 @@ object MultiSourceCompareService {
                                         pluginFilters = pluginFilterSessionOf(source),
                                     ).books
                                 } catch (e: CancellationException) {
-                                    throw e
+                                    // 单源HTTP/JS内部超时可能抛 CancellationException；仅外层任务真取消时才中止，不能吞掉该源计数。
+                                    currentCoroutineContext().ensureActive()
+                                    emptyList()
                                 } catch (_: Throwable) {
                                     emptyList()
                                 }
@@ -511,10 +515,41 @@ object MultiSourceCompareService {
                                     break
                                 }
                             }
+                            // ax81(格格党) 站内搜索接口返回“管理员已关闭此功能”，改用同站作者页按作者发现作品；
+                            // 仍由桌面端从零请求站点页面并校验书名，不依赖手机书架书址。
+                            if (collected.isEmpty() && author.isNotBlank() && source.bookSourceUrl.contains("ax81.com", ignoreCase = true)) {
+                                val authorPageSource = source.copy(
+                                    searchUrl = "/author/{{key}}/",
+                                    ruleSearch = """{"bookList":"class.AIsectionTwo-content","name":"tag.p.0@tag.a@text","bookUrl":"tag.p.0@tag.a@href"}""",
+                                )
+                                collected = try {
+                                    WebBook.getBookListAwait(
+                                        bookSource = authorPageSource,
+                                        key = author,
+                                        allowWebView = false,
+                                        filter = { fName, _ ->
+                                            normalizeBookTitle(fName) == targetNormName
+                                        },
+                                        pluginFilters = pluginFilterSessionOf(authorPageSource),
+                                    ).books.map { sb ->
+                                        val toc = sb.tocUrl.ifBlank {
+                                            if (sb.bookUrl.contains("/ggd/")) sb.bookUrl.replace("/ggd/", "/indexlist/") else ""
+                                        }
+                                        sb.copy(tocUrl = toc, author = sb.author.ifBlank { author })
+                                    }
+                                } catch (e: CancellationException) {
+                                    // 单源HTTP/JS内部超时可能抛 CancellationException；仅外层任务真取消时才中止，不能吞掉该源计数。
+                                    currentCoroutineContext().ensureActive()
+                                    emptyList()
+                                } catch (_: Throwable) {
+                                    emptyList()
+                                }
+                            }
                             collected
                         }.orEmpty()
                     } catch (e: CancellationException) {
-                        throw e
+                        currentCoroutineContext().ensureActive()
+                        emptyList()
                     } catch (_: Throwable) {
                         emptyList()
                     }
