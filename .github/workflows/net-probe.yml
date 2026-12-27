@@ -1,0 +1,19 @@
+name: net-probe
+on:
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Probe maven repos
+        run: |
+          for u in \
+            "https://maven.aliyun.com/repository/gradle-plugin/com/google/devtools/ksp/com.google.devtools.ksp.gradle.plugin/2.3.16/com.google.devtools.ksp.gradle.plugin-2.3.16.pom" \
+            "https://maven.aliyun.com/repository/google/androidx/room3/androidx.room3.gradle.plugin/3.0.3/androidx.room3.gradle.plugin-3.0.3.pom" \
+            "https://dl.google.com/dl/android/maven2/androidx/room3/androidx.room3.gradle.plugin/3.0.3/androidx.room3.gradle.plugin-3.0.3.pom" \
+            "https://plugins.gradle.org/m2/com/google/devtools/ksp/com.google.devtools.ksp.gradle.plugin/2.3.16/com.google.devtools.ksp.gradle.plugin-2.3.16.pom" \
+            "https://repo.maven.apache.org/maven2/" \
+            "https://maven.eazytec-cloud.com/nexus/repository/maven-public/" ; do
+            code=$(curl -s -o /dev/null -w '%{http_code} %{time_total}s' -m 25 -L "$u" || echo FAIL)
+            echo "$code  $u"
+          done
