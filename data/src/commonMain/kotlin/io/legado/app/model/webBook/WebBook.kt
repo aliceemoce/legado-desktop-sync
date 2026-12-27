@@ -107,6 +107,8 @@ object WebBook {
 /** 登录检查后的响应，与列表规则使用同一份地址和正文。 */
         onResponse: ((StrResponse) -> Unit)? = null,
         allowWebView: Boolean = true,
+        /** 单源操作超时 (毫秒); 仅接口显式传入, 未传保持 timeLimit 15s 默认。 */
+        callTimeout: Long? = null,
     ): BookListPage {
         // 插件虚拟源无规则可解析, 命中即转交委派 (搜索走 isSearch=true, 发现走 isSearch=false;
         // 发现路径的 key 即 exploreUrl 分类的 url 段, 交委派自行分派取数面;
@@ -134,6 +136,7 @@ object WebBook {
             baseUrl = bookSource.bookSourceUrl,
             source = bookSource,
             ruleData = ruleData,
+            callTimeout = callTimeout,
             coroutineContext = currentCoroutineContext(),
             selectedOptions = selectedOptions,
             optionSelections = optionSelections,
