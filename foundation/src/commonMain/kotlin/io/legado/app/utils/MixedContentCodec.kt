@@ -137,7 +137,20 @@ object MixedContentCodec {
             if (end <= start || end > text.length) return null
             if (token.isStartTag() || token.isEndTag()) {
                 if (text[end - 1] != '>') return null
-                if (hasNestedLessThanInTag(text, start, end)) return null
+                val nestedLt = nestedLessThanIndexInTag(text, start, end)
+                if (nestedLt != -1) {
+                    // 畸形标签 (标签内部再次出现 '<', 如 pingshuku 的 `<table class='bookone'<tr>`):
+                    // 截断到该 '<' 前, 让外层循环从 '<' 起继续识别后续标签。protectForHtmlParser 对
+                    // token 原样拼接, 因此畸形标签文本保持不变交给 HTML 解析器, 行为同 Jsoup 容错;
+                    // 若整段转义成 &lt; 会丢掉该标签 (class.bookone 搜不到书籍列表)。
+                    val kind = if (token.isEndTag()) TokenKind.EndTag else TokenKind.StartTag
+                    val name = if (token.isEndTag()) {
+                        token.asEndTag().name().lowercase()
+                    } else {
+                        token.asStartTag().name().lowercase()
+                    }
+                    return HtmlToken(start, nestedLt, kind, name)
+                }
                 if (token.isEndTag()) {
                     return HtmlToken(start, end, TokenKind.EndTag, token.asEndTag().name().lowercase())
                 }
@@ -182,13 +195,14 @@ object MixedContentCodec {
         }
     }
 
-    private fun hasNestedLessThanInTag(text: String, start: Int, end: Int): Boolean {
+    /** 返回标签 [start, end) 内嵌 '<' 的位置; 无嵌套返回 -1。 */
+    private fun nestedLessThanIndexInTag(text: String, start: Int, end: Int): Int {
         val limit = end - 1
         var i = start + 1
         if (i < limit && text[i] == '/') i++
         while (i < limit) {
             val c = text[i]
-            if (c == '<') return true
+            if (c == '<') return i
             if (isHtmlSpace(c) || c == '/' || c == '>') break
             i++
         }
@@ -199,11 +213,11 @@ object MixedContentCodec {
                 continue
             }
             if (c == '>') break
-            if (c == '<') return true
+            if (c == '<') return i
             if (c == '=') i++
             while (i < limit) {
                 val a = text[i]
-                if (a == '<') return true
+                if (a == '<') return i
                 if (a == '=' || isHtmlSpace(a) || a == '/' || a == '>') break
                 i++
             }
@@ -225,13 +239,13 @@ object MixedContentCodec {
             } else {
                 while (i < limit) {
                     val u = text[i]
-                    if (u == '<') return true
+                    if (u == '<') return i
                     if (isHtmlSpace(u) || u == '>') break
                     i++
                 }
             }
         }
-        return false
+        return -1
     }
 
     private fun isHtmlSpace(c: Char): Boolean =
