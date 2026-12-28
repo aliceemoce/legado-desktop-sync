@@ -11,7 +11,9 @@ import io.legado.app.data.entities.ReviewPage
 import io.legado.app.data.entities.rule.ReviewRule
 import io.legado.app.exception.NoStackTraceException
 import io.legado.app.help.IntentDataProviders
+import io.legado.app.help.http.SourceSearchBudget
 import io.legado.app.help.http.StrResponse
+import io.legado.app.help.http.withSourceRequestTimeout
 import io.legado.app.help.source.SourceDebugLoggers
 import io.legado.app.model.analyzeRule.AnalyzeRuleFactories
 import io.legado.app.model.analyzeRule.AnalyzeUrlCore
@@ -24,6 +26,7 @@ import io.legado.app.utils.decodeOrNull
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 
 /**
  * 列表翻页游标: 页码 + 上一页解析出的下一页地址。
@@ -107,6 +110,44 @@ object WebBook {
 /** 登录检查后的响应，与列表规则使用同一份地址和正文。 */
         onResponse: ((StrResponse) -> Unit)? = null,
         allowWebView: Boolean = true,
+    ): BookListPage {
+        // 搜索链路安装搜索预算 (30s, 对齐 Android 原版 SearchModel.withTimeout(30_000)):
+        // 整次单源搜索共用同一截止, 并以 SourceSearchBudget 放宽单次请求的 read/call 超时;
+        // 发现/详情/目录/正文等非搜索操作不装预算, 仍按 AppConst.timeLimit (15s) 收口。
+        if (!isSearch) {
+            return getBookListPage(
+                bookSource, key, page, filter, shouldBreak, isSearch, onUrlResolved,
+                selectedOptions, optionSelections, tags, pluginFilters, nextPageUrl,
+                allowFreshInvalidatedOptions, onResponse, allowWebView,
+            )
+        }
+        return withSourceRequestTimeout(AppConst.searchTimeLimit) {
+            withContext(SourceSearchBudget(AppConst.searchTimeLimit)) {
+                getBookListPage(
+                    bookSource, key, page, filter, shouldBreak, isSearch, onUrlResolved,
+                    selectedOptions, optionSelections, tags, pluginFilters, nextPageUrl,
+                    allowFreshInvalidatedOptions, onResponse, allowWebView,
+                )
+            }
+        }
+    }
+
+    private suspend fun getBookListPage(
+        bookSource: BookSource,
+        key: String,
+        page: Int?,
+        filter: ((name: String, author: String) -> Boolean)?,
+        shouldBreak: ((size: Int) -> Boolean)?,
+        isSearch: Boolean,
+        onUrlResolved: ((AnalyzeUrlCore) -> Unit)?,
+        selectedOptions: Map<String, String>?,
+        optionSelections: Map<String, ExploreOptionSelection>?,
+        tags: List<String?>?,
+        pluginFilters: PluginFilterSession?,
+        nextPageUrl: String?,
+        allowFreshInvalidatedOptions: Boolean,
+        onResponse: ((StrResponse) -> Unit)?,
+        allowWebView: Boolean,
     ): BookListPage {
         // 插件虚拟源无规则可解析, 命中即转交委派 (搜索走 isSearch=true, 发现走 isSearch=false;
         // 发现路径的 key 即 exploreUrl 分类的 url 段, 交委派自行分派取数面;

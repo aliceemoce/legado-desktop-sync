@@ -1,7 +1,6 @@
 package io.legado.app.model.webBook
 
 import io.legado.app.constant.AppConst
-import io.legado.app.constant.AppConst.timeLimit
 import io.legado.app.constant.AppLog
 import io.legado.app.data.entities.BookListPage
 import io.legado.app.data.entities.BookSource
@@ -317,8 +316,9 @@ class SearchModel(private val scope: CoroutineScope, private val callBack: CallB
                 var invalidated = false
                 var freshInvalidated = false
                 val largeSourcePool = synchronized(stateLock) { bookSources.size > 30 }
-                val effectiveTimeout = if (largeSourcePool) minOf(timeLimit, 12_000L) else timeLimit
-                val page = withTimeout(effectiveTimeout) {
+                // 单源搜索预算对齐 Android 原版 SearchModel.withTimeout(30_000): 大源池不再压到 12s,
+                // 与 WebBook.getBookListAwait 搜索链路安装的 SourceSearchBudget (30s) 同值。
+                val page = withTimeout(AppConst.searchTimeLimit) {
                     WebBook.getBookListAwait(
                         request.source, request.round.key, request.page,
                         nextPageUrl = request.nextPageUrl,

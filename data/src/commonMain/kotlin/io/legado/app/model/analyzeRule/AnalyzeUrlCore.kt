@@ -19,6 +19,7 @@ import io.legado.app.help.http.KmpHttpClient
 import io.legado.app.help.http.KmpRequestBuilder
 import io.legado.app.help.http.KmpResponse
 import io.legado.app.help.http.OkHttpProxyClientProviders
+import io.legado.app.help.http.SourceSearchBudget
 import io.legado.app.help.http.StrResponse
 import io.legado.app.help.http.addHeaders
 import io.legado.app.help.http.cookieJarHeader
@@ -476,22 +477,33 @@ open class AnalyzeUrlCore(
         }
 
     /**
-     * 一次书源操作的总剩余预算: 显式 callTimeout 在 1..timeLimit 内则保留,
-     * 未设/0(不限)/超上限收口为 timeLimit (15s)。
+     * 一次书源操作的总剩余预算: 默认收口为 timeLimit (15s); 搜索链路安装了 [SourceSearchBudget]
+     * 时改用搜索预算 (30s, 对齐 Android 原版)。显式 callTimeout 在 1..上限 内则保留,
+     * 未设/0(不限)/超上限收口为上限。
      */
-    private suspend fun <T> withSourceOperationTimeout(block: suspend () -> T): T =
-        withSourceRequestTimeout(callTimeout?.takeIf { it in 1..timeLimit } ?: timeLimit, block)
+    private suspend fun <T> withSourceOperationTimeout(block: suspend () -> T): T {
+        val limit = this.coroutineContext[SourceSearchBudget]?.timeoutMillis ?: timeLimit
+        return withSourceRequestTimeout(callTimeout?.takeIf { it in 1..limit } ?: limit, block)
+    }
 
     private fun getClient(): KmpHttpClient {
         val client = OkHttpProxyClientProviders.get().getProxyClient(proxy)
-        if (readTimeout == null && callTimeout == null) return client
+        val searchBudget = this.coroutineContext[SourceSearchBudget]?.timeoutMillis
+        if (readTimeout == null && callTimeout == null && searchBudget == null) return client
+        val limit = searchBudget ?: timeLimit
         return client.newBuilder().apply {
-            // call 整体上限收口到书源操作上限 timeLimit; 显式 callTimeout 更短则保留
+            if (searchBudget != null) {
+                // 搜索链路: 共享 client 默认 read/call 15s 会截断慢站 (原版 HttpHelper 为 read/call 60s),
+                // 按搜索预算放宽本 call 的 read 与整体超时; 非搜索链路不装预算, 行为不变。
+                readTimeout(searchBudget.milliseconds)
+                callTimeout(searchBudget.milliseconds)
+            }
+            // call 整体上限收口到书源操作上限 (非搜索 timeLimit / 搜索 searchBudget); 显式 callTimeout 更短则保留
             readTimeout?.let {
                 readTimeout(it.milliseconds)
-                callTimeout(timeLimit.milliseconds)
+                callTimeout(limit.milliseconds)
             }
-            callTimeout?.let { callTimeout(it.coerceAtMost(timeLimit).milliseconds) }
+            callTimeout?.let { callTimeout(it.coerceAtMost(limit).milliseconds) }
         }.build()
     }
 

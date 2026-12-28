@@ -15,6 +15,18 @@ internal class SourceRequestDeadline(
     companion object Key : CoroutineContext.Key<SourceRequestDeadline>
 }
 
+/**
+ * 搜索链路预算 (毫秒): 仅由搜索入口 (WebBook.getBookListAwait, isSearch=true) 随协程上下文安装,
+ * 让单源搜索按搜索预算 [io.legado.app.constant.AppConst.searchTimeLimit] 收口, 而不是普通书源操作的
+ * timeLimit (15s), 对齐 Android 原版 SearchModel.withTimeout(30_000) / HttpHelper read+call 60s。
+ * 未安装该元素时, AnalyzeUrlCore 的预算与客户端超时行为与原实现完全一致。
+ */
+internal class SourceSearchBudget(
+    val timeoutMillis: Long
+) : AbstractCoroutineContextElement(SourceSearchBudget) {
+    companion object Key : CoroutineContext.Key<SourceSearchBudget>
+}
+
 /** 以 [timeoutMillis] 毫秒剩余预算运行 [block] (须为正); 同源截止只取更早不重置, 已过期立即超时。 */
 internal suspend fun <T> withSourceRequestTimeout(
     timeoutMillis: Long,
