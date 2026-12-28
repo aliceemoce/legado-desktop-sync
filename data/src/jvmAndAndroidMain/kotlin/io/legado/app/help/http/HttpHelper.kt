@@ -72,10 +72,14 @@ private fun createOkHttpClient(): OkHttpClient {
         .readTimeout(15, TimeUnit.SECONDS)
         .callTimeout(CHALLENGE_CALL_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         //.cookieJar(cookieJar = cookieJar)
+        // 对齐 Android 原版 HttpHelper: 书源栈使用 SSLHelper 的不校验信任链/主机名校验器,
+        // 否则证书过期或自签的站点手机端可搜 (原版即如此), 桌面端会直接 PKIX 报错。
+        .sslSocketFactory(SSLHelper.unsafeSSLSocketFactory, SSLHelper.unsafeTrustManager)
         .retryOnConnectionFailure(true)
         .connectionSpecs(specs)
         .followRedirects(true)
         .followSslRedirects(true)
+        .hostnameVerifier(SSLHelper.unsafeHostnameVerifier)
         .addInterceptor(OkHttpExceptionInterceptor)
         .addInterceptor { chain ->
             var request = chain.request()

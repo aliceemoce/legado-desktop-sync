@@ -1,6 +1,5 @@
 package io.legado.app.model.fileBook
 
-import io.legado.app.constant.AppLog
 import io.legado.app.constant.BookType
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.REMOTE_ARCHIVE_META_VARIABLE
@@ -22,7 +21,7 @@ import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 
 /**
- * 本地 cbz 的 [ZipFileWrapper] 实现 (iOS/鸿蒙共用)。
+ * 本地 cbz/epub 的 [ZipFileWrapper] 实现 (iOS/鸿蒙共用)。
  *
  * 与 JVM 侧 `LocalZipWrapper` (java.util.zip.ZipFile) 等价, 但用 commonMain 的
  * [RemoteZipCore] 做纯 Kotlin zip 解析 —— native 端无 java.util.zip, 这是唯一的
@@ -64,12 +63,10 @@ internal class NativeZipFileWrapper(private val filePath: String) : ZipFileWrapp
 
     override fun displayName(entry: ZipEntry): String? = meta()[entry.name]?.entry?.displayName
 
-    override fun getInputStream(entry: ZipEntry): InputStream? = runCatching {
+    override fun getInputStream(entry: ZipEntry): InputStream? {
         val m = meta()[entry.name] ?: return null
-        core.readDecompressed(m).toInputStream()
-    }.onFailure {
-        AppLog.put("读取cbz条目失败: ${entry.name}\n${it.message}", it)
-    }.getOrNull()
+        return core.readDecompressed(m).toInputStream()
+    }
 
     override fun entries(): List<ZipEntry> = meta().values.map { it.entry }
 
@@ -116,31 +113,30 @@ internal fun FileHandle.readRangeAt(offset: Long, length: Int): ByteArray {
  *
  * # 分支语义与 app 端 `ZipFileWrappers.create` 对齐
  * - WebDAV / HTTP: [RemoteZipWrapper] + WebDav 范围读取 (与 desktop / app 同语义)
- * - 本地 .cbz/.zip: [NativeZipFileWrapper] (路径取 [LocalBookLocators] 解析后的可用引用:
+ * - 本地 .cbz/.zip/.epub: [NativeZipFileWrapper] (路径取 [LocalBookLocators] 解析后的可用引用:
  *   引用失效时按文件名在书籍保存位置/导入目录找回, 只定位不回写 bookUrl)
  * - 其他本地压缩包: native 端无 libarchive 解码库, 返回 null (调用方按失败处理,
  *   与 `NativeArchiveProvider` 对 rar/7z 抛明确异常的口径一致)
  *
  * 在 iOS `IosProviderRegistry` / 鸿蒙 `OhosProviderRegistry` 启动早期注册一次
- * (任何 cbz 解析之前)。
+ * (任何 cbz/epub 解析之前)。
  */
 class NativeZipFileWrapperFactory : ZipFileWrapperFactory {
 
-    override fun create(book: Book): ZipFileWrapperFactory.CreateResult? = runCatching {
+    override fun create(book: Book): ZipFileWrapperFactory.CreateResult? {
         val url = book.bookUrl
-        when {
+        return when {
             url.startsWith(BookType.webDavTag) || url.startsWith("http") -> createRemote(book)
             else -> createLocal(book)
         }
-    }.onFailure {
-        AppLog.put("读取Cbz文件失败\n${it.message}", it)
-    }.getOrNull()
+    }
 
     private fun createRemote(book: Book): ZipFileWrapperFactory.CreateResult {
         val url = book.getRemoteUrl() ?: book.bookUrl
         // 带 serverID 的路径按该服务器解析 (失败原样抛出); 只有无 serverID 才回落默认配置
-        val webDav = AppWebDavShared.webDavForPath(url)
-            ?: throw WebDavException("No Auth")
+        val webDav = runBlockingInScope(EmptyCoroutineContext) {
+            AppWebDavShared.webDavForPathAwait(url)
+        } ?: throw WebDavException("No Auth")
         var eocd = 0L
         var central = 0L
         var size = 0L
@@ -166,8 +162,9 @@ class NativeZipFileWrapperFactory : ZipFileWrapperFactory {
     private fun createLocal(book: Book): ZipFileWrapperFactory.CreateResult? {
         // 本地路径取解析后的可用引用 (引用失效时按文件名在书籍保存位置/导入目录找回, 只定位不回写)
         val path = LocalBookLocators.get().getReadableFileRef(book) ?: return null
-        val lower = path.lowercase()
-        if (!lower.endsWith(".cbz") && !lower.endsWith(".zip")) return null
+        if (listOf(book.originName, path).none { name ->
+                name.lowercase().let { it.endsWith(".cbz") || it.endsWith(".zip") || it.endsWith(".epub") }
+            }) return null
         val file = File(path)
         if (!file.exists() || !file.isFile) return null
         return ZipFileWrapperFactory.CreateResult(NativeZipFileWrapper(path))

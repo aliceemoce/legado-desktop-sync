@@ -19,6 +19,7 @@ import io.legado.app.help.http.KmpHttpClient
 import io.legado.app.help.http.KmpRequestBuilder
 import io.legado.app.help.http.KmpResponse
 import io.legado.app.help.http.OkHttpProxyClientProviders
+import io.legado.app.help.http.SourceSearchBudget
 import io.legado.app.help.http.StrResponse
 import io.legado.app.help.http.addHeaders
 import io.legado.app.help.http.cookieJarHeader
@@ -350,18 +351,11 @@ open class AnalyzeUrlCore(
         allowWebView: Boolean = true,
     ): StrResponse {
         getByteArrayIfDataUri()?.let { return StrResponse(url, it.toHexString()) }
-        return withSourceOperationTimeout {
-            concurrentRateLimiter.withLimit {
-                setCookie()
-                try {
-                    if (option?.useWebView == true && allowWebView) {
-                        getWebViewResponse(jsStr, sourceRegex)
-                    } else {
-                        getOkHttpStrResponse()
-                    }
-                } finally {
-                    saveCookie()
-                }
+        return withSourceRequest {
+            if (option?.useWebView == true && allowWebView) {
+                getWebViewResponse(jsStr, sourceRegex)
+            } else {
+                getOkHttpStrResponse()
             }
         }
     }
@@ -454,56 +448,62 @@ open class AnalyzeUrlCore(
     /**
      * 访问网站,返回Response
      */
-    suspend fun getResponseAwait(): KmpResponse =
-        withSourceOperationTimeout { sourceResponseCall { it } }
+    suspend fun getResponseAwait(): KmpResponse = sourceResponseCall { it }
 
-    /**
-     * 书源请求公共路径: 限流排队/setCookie/统一请求配置/saveCookie, 最终响应体由 [consume]
-     * 在回调内读取 (取消可中断), raw 响应本身不关闭交调用方。
-     */
     private suspend fun <T> sourceResponseCall(consume: (KmpResponse) -> T): T =
+        withSourceRequest {
+            getClient().newCallConsume(option?.retry ?: 0, {
+                addHeaders(headerMap)
+                tagKmp(String::class, rawUrl)
+                configureRequest()
+            }, consume)
+        }
+
+    private suspend fun <T> withSourceRequest(block: suspend () -> T): T =
         concurrentRateLimiter.withLimit {
-            setCookie()
-            try {
-                getClient().newCallConsume(option?.retry ?: 0, {
-                    addHeaders(headerMap)
-                    tagKmp(String::class, rawUrl)
-                    configureRequest()
-                }, consume)
-            } finally {
-                saveCookie()
+            withSourceOperationTimeout {
+                setCookie()
+                try {
+                    block()
+                } finally {
+                    saveCookie()
+                }
             }
         }
 
     /**
-     * 一次书源操作的总剩余预算: 显式 callTimeout 在 1..maxSourceOperationTimeLimit 内则保留,
-     * 未设/0(不限)/超上限收口为 timeLimit (15s)。
+     * 一次书源操作的总剩余预算:
+     * - 显式 callTimeout (接口 /searchBook?timeout= 透传) 在 1..maxSourceOperationTimeLimit 内时按显式值;
+     * - 否则取链路预算: 搜索链路 (安装了 SourceSearchBudget) 为 30s (对齐 Android 原版
+     *   SearchModel.withTimeout(30_000)), 其他操作为 timeLimit (15s)。
      */
-    private suspend fun <T> withSourceOperationTimeout(block: suspend () -> T): T =
-        withSourceRequestTimeout(
-            callTimeout?.takeIf { it in 1..AppConst.maxSourceOperationTimeLimit } ?: timeLimit,
-            block
-        )
+    private suspend fun <T> withSourceOperationTimeout(block: suspend () -> T): T {
+        val chainLimit = this.coroutineContext[SourceSearchBudget]?.timeoutMillis ?: timeLimit
+        val limit = callTimeout?.takeIf { it in 1..AppConst.maxSourceOperationTimeLimit } ?: chainLimit
+        return withSourceRequestTimeout(limit, block)
+    }
 
     private fun getClient(): KmpHttpClient {
         val client = OkHttpProxyClientProviders.get().getProxyClient(proxy)
-        if (readTimeout == null && callTimeout == null) return client
+        val searchBudget = this.coroutineContext[SourceSearchBudget]?.timeoutMillis
+        if (readTimeout == null && callTimeout == null && searchBudget == null) return client
+        // 预算上限: 显式 callTimeout (接口透传, 1..maxSourceOperationTimeLimit) > 搜索预算 (30s) > timeLimit (15s)
+        val limit = callTimeout?.takeIf { it in 1..AppConst.maxSourceOperationTimeLimit }
+            ?: searchBudget ?: timeLimit
         return client.newBuilder().apply {
-            // call 整体上限收口到书源操作上限; 显式 callTimeout 更短则保留
+            if (searchBudget != null || callTimeout != null) {
+                // 搜索链路 / 显式 callTimeout: 基础 client 默认 read/call 15s 会截断慢站
+                // (原版 HttpHelper 为 read/call 60s); 按预算放宽本 call 的 read 与整体超时
+                readTimeout(limit.milliseconds)
+                callTimeout(limit.milliseconds)
+            }
             readTimeout?.let {
                 readTimeout(it.milliseconds)
-                callTimeout(timeLimit.milliseconds)
+                callTimeout(limit.milliseconds)
             }
-            callTimeout?.let {
-                if (it > 0) {
-                    val budget = it.coerceAtMost(AppConst.maxSourceOperationTimeLimit)
-                    callTimeout(budget.milliseconds)
-                    // 基础 client 读超时固定 15s; 显式放宽总预算时读超时同步放宽,
-                    // 否则站点 15s 内不回包会先报读超时
-                    if (readTimeout == null) readTimeout(budget.milliseconds)
-                } else {
-                    callTimeout(0.milliseconds)
-                }
+            if (callTimeout != null && callTimeout !in 1..AppConst.maxSourceOperationTimeLimit) {
+                // 显式 0/负值(不限) 保持原语义
+                callTimeout(0.milliseconds)
             }
         }.build()
     }
@@ -521,8 +521,8 @@ open class AnalyzeUrlCore(
     /**
      * 访问网站,返回ByteArray
      */
-    suspend fun getByteArrayAwait(): ByteArray = getByteArrayIfDataUri() ?: withSourceOperationTimeout {
-        sourceResponseCall { response -> response.body.bytes().also { response.close() } }
+    suspend fun getByteArrayAwait(): ByteArray = getByteArrayIfDataUri() ?: sourceResponseCall { response ->
+        response.body.bytes().also { response.close() }
     }
 
     fun getByteArray(): ByteArray = runBlockingInScope(coroutineContext) { getByteArrayAwait() }

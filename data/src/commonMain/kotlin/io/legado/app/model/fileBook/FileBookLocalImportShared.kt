@@ -7,18 +7,20 @@ import kotlinx.coroutines.runBlocking
 import io.legado.app.constant.AppLog
 import io.legado.app.constant.AppPattern
 import io.legado.app.constant.BookType
+import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.Book
 import io.legado.app.exception.EmptyFileException
 import io.legado.app.exception.NoStackTraceException
 import io.legado.app.help.FileUtilsCommon
 import io.legado.app.help.book.isAudio
+import io.legado.app.help.book.isNotShelf
 import io.legado.app.help.book.isVideo
 import io.legado.app.help.i18n.AppStringKey
 import io.legado.app.help.i18n.appString
 import io.legado.app.utils.systemCurrentTimeMillis
-import io.legado.app.utils.ignoreError
 import io.legado.app.utils.AlphanumComparator
 import io.legado.app.utils.File
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * 本地目录书的内容类型 (选择目录后由用户选定)。
@@ -105,14 +107,17 @@ object FileBookLocalImportShared {
     private fun writeFirstPageCover(book: Book, accessor: FileBookAccessor) {
         val first = firstPageRef(accessor, book.bookUrl) ?: return
         val coverPath = accessor.getCoverPath(book.bookUrl)
-        val written = runCatching {
-            val input = accessor.openLocalFileRef(first) ?: return@runCatching false
-            try {
-                BitmapProviders.get().decodeStreamAndCompressToJpeg(input, File(coverPath), 90)
-            } finally {
-                ignoreError { input.close() }
-            }
-        }.getOrDefault(false)
+        val written = try {
+            val outFile = File(resolveStoredLocalPath(coverPath))
+            val bitmapProvider = BitmapProviders.get()
+            val input = accessor.openLocalFileRef(first) ?: return
+            bitmapProvider.decodeStreamAndCompressToJpeg(input, outFile, 90)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLog.put("写入目录书封面失败\n${e.message}", e)
+            false
+        }
         if (written) book.coverUrl = coverPath
     }
 
@@ -183,6 +188,32 @@ object FileBookLocalImportShared {
             }
         }
 
+    private fun localFileType(fileName: String): Int = when {
+        fileName.endsWith(".cbz", true) -> BookType.image or BookType.local
+        AppPattern.videoFileRegex.matches(fileName) -> BookType.video or BookType.local
+        AppPattern.localAudioFileRegex.matches(fileName) -> BookType.audio or BookType.local
+        else -> BookType.text or BookType.local
+    }
+
+    private fun buildLocalBook(
+        accessor: FileBookAccessor,
+        fileName: String,
+        lastModified: Long,
+        storedRef: String,
+        type: Int,
+    ): Book {
+        val (name, author) = accessor.analyzeNameAuthor(fileName)
+        return Book(
+            bookUrl = storedRef,
+            name = name,
+            author = author,
+            originName = fileName,
+            latestChapterTime = lastModified,
+            origin = storedRef,
+            type = type
+        )
+    }
+
     /**
      * @param accessor 平台文件原语 (条目名不可读时由其实现报错)
      * @param ref 平台文件引用原样 (压缩包解包走它)
@@ -203,32 +234,18 @@ object FileBookLocalImportShared {
         parent: kotlinx.coroutines.Job? = null,
     ): Book {
         if (size == 0L) throw EmptyFileException("Unexpected empty File")
-        val (name, author) = accessor.analyzeNameAuthor(fileName)
-        var type = BookType.text or BookType.local
-        when {
-            fileName.endsWith(".cbz", true) -> type = BookType.image or BookType.local
-            AppPattern.videoFileRegex.matches(fileName) -> type = BookType.video or BookType.local
-            AppPattern.localAudioFileRegex.matches(fileName) -> type = BookType.audio or BookType.local
-            AppPattern.archiveFileRegex.matches(fileName) -> {
-                if (archiveHasBookFile(ref)) {
-                    // 逐条写盘钩子 (仅实际本地导入传入): 同一包内两条目解析到同一落盘目标时
-                    // (如 SAF 的目标 doc 由上一轮 saveBookFile 刚建出), 后一条在覆盖前按实际目标引用拒绝
-                    return accessor.importFromArchive(
-                        ref, null, parent, bookEntryFilter(parent), archiveSaveHook(parent),
-                    ).firstOrNull()
-                        ?: throw NoStackTraceException(appString(AppStringKey.unsupport_archivefile_entry))
-                }
-            }
+        val type = localFileType(fileName)
+        if (type == (BookType.text or BookType.local) &&
+            AppPattern.archiveFileRegex.matches(fileName) && archiveHasBookFile(ref)
+        ) {
+            // 逐条写盘钩子 (仅实际本地导入传入): 同一包内两条目解析到同一落盘目标时
+            // (如 SAF 的目标 doc 由上一轮 saveBookFile 刚建出), 后一条在覆盖前按实际目标引用拒绝
+            return accessor.importFromArchive(
+                ref, null, parent, bookEntryFilter(parent), archiveSaveHook(parent),
+            ).firstOrNull()
+                ?: throw NoStackTraceException(appString(AppStringKey.unsupport_archivefile_entry))
         }
-        val book = Book(
-            bookUrl = storedRef,
-            name = name,
-            author = author,
-            originName = fileName,
-            latestChapterTime = lastModified,
-            origin = storedRef,
-            type = type
-        )
+        val book = buildLocalBook(accessor, fileName, lastModified, storedRef, type)
         // 音视频书导入时取一次封面 (内嵌封面优先, 视频无内嵌取首帧); 取不到留空,
         // 界面按默认封面显示, 不阻断导入
         if (book.isVideo || book.isAudio) {
@@ -238,5 +255,29 @@ object FileBookLocalImportShared {
             FileBook.upMediaCover(book)
         }
         return FileBookRemoteImportShared.importBook(book)
+    }
+
+    /**
+     * 以未入架临时书打开本地文件: 先只读核对同书址是否已在书架, 已在架直接返回在架原书
+     * (不覆写封面、不建临时书); 否则构造内存 Book (不写库), 退出时由调用方决定加入书架或丢弃。
+     */
+    suspend fun openTemporaryLocalFile(
+        accessor: FileBookAccessor,
+        fileName: String,
+        size: Long,
+        lastModified: Long,
+        storedRef: String,
+    ): Book {
+        if (size == 0L) throw EmptyFileException("Unexpected empty File")
+        AppDbProviders.get().bookDao.getBook(storedRef)
+            ?.takeUnless { it.isNotShelf }
+            ?.let { return it }
+        val book = buildLocalBook(
+            accessor, fileName, lastModified, storedRef,
+            localFileType(fileName) or BookType.notShelf,
+        )
+        if (book.isVideo || book.isAudio) FileBook.upMediaCover(book)
+        FileBook.upBookInfo(book)
+        return book
     }
 }

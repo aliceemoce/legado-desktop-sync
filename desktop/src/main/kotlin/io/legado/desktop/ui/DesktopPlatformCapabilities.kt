@@ -185,6 +185,9 @@ object DesktopPlatformCapabilities : SharedPlatformCapabilities {
     // 已组合的字符串, 所以与安卓一样靠重启生效 (对照原版 appCtx.restart())
     override val languageSwitchSupported: Boolean get() = true
 
+    // 更新渠道: 桌面消费 updateToVariant (正式版 / beta)
+    override val updateChannelSupported: Boolean get() = true
+
     // 桌面歌词是同级独立窗口, 无系统权限门槛
     override val audioLyricOverlaySupported: Boolean get() = true
 
@@ -604,7 +607,7 @@ object DesktopPlatformCapabilities : SharedPlatformCapabilities {
         server.invoke(
             ObjectName("com.sun.management:type=HotSpotDiagnostic"),
             "dumpHeap",
-            arrayOf(heapFile.absolutePath, true),
+            arrayOf<Any?>(heapFile.absolutePath, true),
             arrayOf("java.lang.String", "boolean"),
         )
         heapFile
@@ -1199,7 +1202,7 @@ object DesktopPlatformCapabilities : SharedPlatformCapabilities {
         // 页面请求作用域持有本次分发: 页面真退即停止, 不再投窗口队列
         scope.launch(Dispatchers.IO) {
             try {
-                FileAssociationDispatch.dispatch(
+                FileAssociationDispatch.importToShelf(
                     file.absolutePath,
                     onUnknownFile = { name ->
                         // 未知文件确认走本页阶段 (阶段归请求, 不在能力面弹宿主框)

@@ -4,11 +4,13 @@ package io.legado.app.model.fileBook
 
 import io.legado.app.constant.AppLog
 import io.legado.app.constant.DirUsage
+import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.Book
 import io.legado.app.exception.NoStackTraceException
 import io.legado.app.exception.SecurityException
 import io.legado.app.help.book.requireBookSaveDir
 import io.legado.app.help.copyToFileAtomically
+import io.legado.app.help.file.AppFilesDirs
 import io.legado.app.help.storage.BackupFileOps
 import io.legado.app.lib.webdav.WebDav
 import io.legado.app.utils.File
@@ -17,8 +19,10 @@ import io.legado.app.utils.IosSecurityScopeLease
 import io.legado.app.utils.IosSecurityScopedStorage
 import io.legado.app.utils.atomicWriteTempPath
 import io.legado.app.utils.canonicalizeUri
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import okio.FileSystem
@@ -74,19 +78,18 @@ private const val AV_HTTP_HEADER_FIELDS_KEY = "AVURLAssetHTTPHeaderFieldsKey"
 class IosAuthorizedFileBookAccessor : NativeFileBookAccessor() {
 
     /**
-     * 书文件读不到时按压缩包名找回原压缩包重新解压后打开 (对照原版 `BaseFileBook.getBookInputStream`
-     * 的 `Book.getArchiveUri` 回退分支); 回退内重新导入与再打开仍回到本授权实例的叶子原语。
+     * 四端共用回退链: 先本地授权读取, 失败按压缩包名重新解包, 再 WebDav 下载后重开。
+     * 非 `file:` 引用 (含 `webDav::`) 同样走回退链, 允许远端下载后转为本地引用再打开。
      */
-    override fun getBookInputStream(book: Book, parent: Job?): InputStream {
-        // 非本地 file: 引用不进入本地授权/协调层 (基类直接按路径打开), 与旧委托实现口径一致
-        if (!book.bookUrl.startsWith("file:")) return super.getBookInputStream(book, parent)
-        val opened = runCatching { openReadableStream(localFilePathOf(book), parent) }
-        opened.getOrNull()?.let { return it }
-        val failure = opened.exceptionOrNull()!!
-        if (failure is CancellationException) throw failure
-        reopenFromArchive(book, parent)?.let { return it }
-        throw failure
-    }
+    override fun getBookInputStream(book: Book, parent: Job?): InputStream =
+        openBookInputStreamWithFallbacks(
+            book = book,
+            parent = parent,
+            openLocal = { b ->
+                val path = localFilePathOf(b)
+                if (b.bookUrl.startsWith("file:")) openReadableStream(path, parent) else openLocalFile(path)
+            },
+        )
 
     override fun <T> withReadableFile(
         stablePath: String,
@@ -327,6 +330,63 @@ class IosAuthorizedFileBookAccessor : NativeFileBookAccessor() {
             true
         } finally {
             lease.close()
+        }
+    }
+    private fun isSystemInboxFile(bookUrl: String): Boolean {
+        if (!bookUrl.startsWith("file:")) return false
+        val path = resolveLocalFile(bookUrl).absolutePath
+        val inboxPrefix = AppFilesDirs.get().filesDir.trimEnd('/') + "/Inbox/"
+        return path.startsWith(inboxPrefix)
+    }
+
+    override suspend fun persistTransientBookIfNeeded(book: Book, parent: Job?): Book {
+        if (TempBookPersistence.isStagedTemporary(book.bookUrl) || isSystemInboxFile(book.bookUrl)) {
+            val src = resolveLocalFile(book.bookUrl)
+            val fileName = book.originName.ifBlank { src.name }
+            val durable = TempBookPersistence.persist(src.path, fileName, parent)
+            val newRef = "file://" + File(durable).absolutePath
+            return book.copy(bookUrl = newRef, origin = newRef)
+        }
+        return book
+    }
+
+    private val retainLock = SynchronizedObject()
+    private val retainedInboxPaths = mutableSetOf<String>()
+
+    override fun retainTransientFile(ref: String) {
+        val path = resolveLocalFile(ref).absolutePath
+        val inboxPrefix = AppFilesDirs.get().filesDir.trimEnd('/') + "/Inbox/"
+        if (!path.startsWith(inboxPrefix)) return
+        synchronized(retainLock) { retainedInboxPaths += path }
+    }
+
+    override suspend fun cleanOrphanedTransientFiles() {
+        val inboxDir = File(AppFilesDirs.get().filesDir.trimEnd('/') + "/Inbox")
+        val files = inboxDir.listFiles()?.filter { it.isFile }.orEmpty()
+        if (files.isEmpty()) return
+        val bookDao = AppDbProviders.get().bookDao
+        for (file in files) {
+            if (synchronized(retainLock) { file.absolutePath in retainedInboxPaths }) continue
+            val referenced = try {
+                bookDao.getBook("file://${file.absolutePath}") != null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                AppLog.put("Inbox 残留清理跳过: 读库失败 ${e.message}", e)
+                return
+            }
+            if (!referenced && file.delete()) {
+                AppLog.put("Inbox 残留副本已清理: ${file.name}")
+            }
+        }
+    }
+
+    override fun releaseTransientBook(book: Book) {
+        super.releaseTransientBook(book)
+        if (isSystemInboxFile(book.bookUrl)) {
+            val file = resolveLocalFile(book.bookUrl)
+            synchronized(retainLock) { retainedInboxPaths -= file.absolutePath }
+            file.delete()
         }
     }
 }

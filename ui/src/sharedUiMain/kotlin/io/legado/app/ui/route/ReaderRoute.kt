@@ -8,6 +8,7 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -36,9 +37,6 @@ import io.legado.app.constant.PageAnim
 import io.legado.app.data.AppDbProviders
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookProgress
-import io.legado.app.help.book.isLocal
-import io.legado.app.help.book.isRemoteVideo
-import io.legado.app.help.book.isMediaDirBook
 import io.legado.app.help.book.isNotShelf
 import io.legado.app.help.config.AppConfigProviders
 import io.legado.app.help.config.HelpVersion
@@ -68,10 +66,11 @@ import io.legado.app.ui.book.read.ReadConfigChange
 import io.legado.app.ui.book.read.ReadMenuAction
 import io.legado.app.ui.book.read.ReadMenuController
 import io.legado.app.data.entities.Bookmark
-import io.legado.app.ui.book.manage.ShelfDeleteConfirmDialog
-import io.legado.app.ui.book.manage.ShelfDeleteRequest
-import io.legado.app.ui.book.manage.confirmShelfDelete
-import io.legado.app.ui.book.manage.startShelfDelete
+import io.legado.app.ui.book.manage.UnshelvedBookExitDialog
+import io.legado.app.ui.book.manage.addUnshelvedToShelf
+import io.legado.app.ui.book.manage.discardUnshelvedAndExit
+import io.legado.app.ui.book.manage.exitRoute
+import io.legado.app.ui.book.read.BaseReadMenuState
 import io.legado.app.ui.book.read.ReaderDialogEvent
 import io.legado.app.ui.book.read.ReaderPlatformProvider
 import io.legado.app.ui.book.read.ReaderPlatformProviders
@@ -122,12 +121,10 @@ import io.legado.app.utils.ignoreError
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import legado.ui.generated.resources.Res
-import legado.ui.generated.resources.add_to_bookshelf
 import legado.ui.generated.resources.cancel
 import legado.ui.generated.resources.chapter_pay
 import legado.ui.generated.resources.chapter_jump_confirm
 import legado.ui.generated.resources.chapter_jump_confirm_msg
-import legado.ui.generated.resources.check_add_bookshelf
 import legado.ui.generated.resources.cloud_progress_exceeds_current
 import legado.ui.generated.resources.draw
 import legado.ui.generated.resources.name
@@ -255,6 +252,8 @@ fun ReaderRoute(
     //    都会重算, 离开可见期恢复非阅读页规则。
     ReaderSystemBarAppearanceEffect(screenModel)
 
+    val currentBook by screenModel.viewModel.book.collectAsState()
+
     // region 排版参数注入（对照原版 ContentTextView.onSizeChanged → ChapterProvider.upViewSize
     // + TextStyleProvider.upStyle）
     val density = LocalDensity.current
@@ -280,12 +279,21 @@ fun ReaderRoute(
     // 正文区实测尺寸 / 阅读配置变化 → 以新视口重排（VM 内部对高度-only 变化去抖，
     // 宽度变化即时，见 ReadBookViewModelShared.updateLayoutConfig）
     LaunchedEffect(
-        screenModel, textAreaSize, configVersion, density, readBookConfig,
+        screenModel,
+        textAreaSize,
+        configVersion,
+        density,
+        readBookConfig,
+        currentBook?.config?.imageStyle,
     ) {
         val textArea = textAreaSize ?: return@LaunchedEffect
         screenModel.viewModel.updateLayoutConfig(
             buildLayoutConfig(
-                textArea, density, readBookConfig, screenModel.viewModel.pageAnim
+                textArea,
+                density,
+                readBookConfig,
+                screenModel.viewModel.pageAnim,
+                currentBook?.config?.imageStyle,
             )
         )
     }
@@ -440,24 +448,43 @@ fun ReaderRoute(
     // 过期值；body 在按键时刻执行必然读到最新值，故 enabled 只做响应式栈顶判定。
     // 弹框/toast 文案在组合期预取 (onBack 非 @Composable 不能 stringResource)。
     val readAloudPauseText = stringResource(Res.string.read_aloud_pause)
-    val currentBook by screenModel.viewModel.book.collectAsState()
-    // 取消入架时的移出确认 (可删源本地书带勾选, 与详情页下架共用同一套)
-    var shelfDeleteRequest by remember { mutableStateOf<ShelfDeleteRequest?>(null) }
-    // 取消入架: 本地书先按需选是否删源文件再移出; 网文/远端视频书/目录书没有可删的本地源文件, 只移出记录
-    val removeFromShelfAndExit: (Book) -> Unit = { target ->
-        if (target.isLocal && !target.isRemoteVideo && !target.isMediaDirBook) {
-            shelfDeleteRequest = startShelfDelete(target) { navigator.pop() }
-        } else {
-            screenModel.viewModel.removeFromBookshelf { navigator.pop() }
+    var unshelvedExitBusy by remember { mutableStateOf(false) }
+
+    val handleReaderExit: () -> Unit = {
+        if (!unshelvedExitBusy) {
+            val readBookPlatform = ReadBookPlatforms.get()
+            if (readBookPlatform.isReadAloudRun && !readBookPlatform.isReadAloudPause) {
+                readBookPlatform.pauseReadAloud()
+                Toasters.get().toast(readAloudPauseText)
+            } else if (menuController.state.autoPage) {
+                provider.autoPageStop(screenModel)
+            } else {
+                val book = screenModel.currentBook
+                if (book != null && book.isNotShelf) {
+                    if (AppConfigProviders.get().showAddToShelfAlert) {
+                        screenModel.postDialogEvent(ReaderDialogEvent.AddToShelfConfirm)
+                    } else {
+                        unshelvedExitBusy = true
+                        book.sessionCopy().discardUnshelvedAndExit(
+                            navigator = navigator,
+                            onBeforeExit = { screenModel.viewModel.clearDiscardedCurrentBook(book.bookUrl) },
+                            onFinished = { unshelvedExitBusy = false },
+                        )
+                    }
+                } else {
+                    exitRoute(navigator)
+                }
+            }
         }
     }
+
+    SideEffect {
+        (menuController.state as? BaseReadMenuState)?.onExitRequest = handleReaderExit
+    }
+
     AppBackHandler(enabled = isTopEntry) {
+        if (unshelvedExitBusy) return@AppBackHandler
         // ⓪ 选区/图片菜单显示中: 返回键先取消选择 + 同步关平台浮动菜单, 不退出阅读页
-        // (对照原版 textActionMenu 显示时 BACK 先 dismiss 菜单)。此前缺这一段, BACK 直接
-        // navigator.pop() 整页出栈, 鸿蒙 ArkTS 叠层菜单要等退场动画结束 onDispose→onExit
-        // 才被隐藏, 表现为"返回后动画播完菜单才关"。同步直调平台关菜单的理由同
-        // onDismissTextActionMenu (isActive 下降沿 → selectionDismissed 事件链兜底仍在);
-        // 判定口径与 ReadViewComposable 手势层一致 (isActive || imageMenuShowing)。
         if (screenModel.selection.isActive || screenModel.selection.imageMenuShowing) {
             provider.dismissTextActionMenu(screenModel)
             screenModel.selection.cancel()
@@ -474,24 +501,7 @@ fun ReaderRoute(
             screenModel.restoreLastBookProcess()
             return@AppBackHandler
         }
-        // ② 朗读暂停 (原版: BaseReadAloudService.isPlay() = isRun && !pause, 暂停态不重复触发)
-        val readBookPlatform = ReadBookPlatforms.get()
-        if (readBookPlatform.isReadAloudRun && !readBookPlatform.isReadAloudPause) {
-            readBookPlatform.pauseReadAloud()
-            Toasters.get().toast(readAloudPauseText)
-            return@AppBackHandler
-        }
-        // ④ 自动翻页停止 (原版: isAutoPage → autoPageStop)
-        if (menuController.state.autoPage) {
-            provider.autoPageStop(screenModel)
-            return@AppBackHandler
-        }
-        // 未入架书退出确认 (原版 finish 的"加入书架"确认框，语义见上方注释)
-        if (currentBook?.isNotShelf == true && AppConfigProviders.get().showAddToShelfAlert) {
-            screenModel.postDialogEvent(ReaderDialogEvent.AddToShelfConfirm)
-        } else {
-            navigator.pop()
-        }
+        handleReaderExit()
     }
     // 方向键 (用户拍板 2026-08): 阅读键盘只保留方向键, PageUp/PageDown/Space 不再绑定;
     // 键位随翻页方向自适应——左右翻页模式 ←/→=翻页、↑/↓=章节切换;
@@ -899,26 +909,34 @@ fun ReaderRoute(
         }
 
         is ReaderDialogEvent.AddToShelfConfirm -> {
-            // 未入架书退出确认 (对照原版 BaseReadActivity.finish 的 alert：
-            // 确定=入架后不退出留在阅读界面；取消=删除后退出；点外部关闭留在阅读页)
             val book = screenModel.currentBook
             if (book == null) {
                 closeDialog()
             } else {
-                AppAlertDialog(
+                UnshelvedBookExitDialog(
+                    bookName = book.name,
+                    busy = unshelvedExitBusy,
                     onDismissRequest = { closeDialog() },
-                    title = stringResource(Res.string.add_to_bookshelf),
-                    message = stringResource(Res.string.check_add_bookshelf, book.name),
-                    okButton = AlertButton(stringResource(Res.string.ok)) {
-                        // 入架成功后才关弹框：toggleBookshelfCore 原地清掉 book.type 的 notShelf 位，
-                        // 关弹框触发重组使 AppBackHandler.enabled 重求值为 false，下次返回直接退出不再弹框
-                        screenModel.viewModel.addToBookshelf {
-                            closeDialog()
+                    onAddToShelf = {
+                        unshelvedExitBusy = true
+                        book.sessionCopy().addUnshelvedToShelf(
+                            scope = scope,
+                            chapters = screenModel.viewModel.chapterList.value,
+                        ) { ok ->
+                            unshelvedExitBusy = false
+                            if (ok) closeDialog()
                         }
                     },
-                    cancelButton = AlertButton(stringResource(Res.string.cancel)) {
-                        closeDialog()
-                        removeFromShelfAndExit(book)
+                    onCancelExit = {
+                        unshelvedExitBusy = true
+                        book.sessionCopy().discardUnshelvedAndExit(
+                            navigator = navigator,
+                            onBeforeExit = {
+                                screenModel.viewModel.clearDiscardedCurrentBook(book.bookUrl)
+                                closeDialog()
+                            },
+                            onFinished = { unshelvedExitBusy = false },
+                        )
                     },
                 )
             }
@@ -1263,11 +1281,18 @@ fun ReaderRoute(
                             // 图片样式影响 `ReadBook.pageAnim()` 的滚动→覆盖降级：切入 SINGLE 会降级，
                             // 从 SINGLE 切出会恢复滚动，两个方向都得重建翻页委托。原版只在
                             // `imageStyle == SINGLE` 时调 upPageAnim，切出时委托会停在覆盖不回滚动，此处不对齐。
+                            // PAGE_ANIM 同时触发排版配置重算（图片样式纳入 LayoutConfig），
+                            // 按当前窗口从处理缓存重排（保偏移）。
                             ReadBookEvents.postConfig(ReadConfigChange.PAGE_ANIM)
-                            // 对照原版 menu_image_style → ReadBook.loadContent(false): 保偏移
-                            screenModel.viewModel.loadChapter(
-                                screenModel.viewModel.durChapterIndex.value,
-                                keepScrollOffset = true,
+                            val textArea = textAreaSize ?: return@launch
+                            screenModel.viewModel.updateLayoutConfig(
+                                buildLayoutConfig(
+                                    textArea,
+                                    density,
+                                    readBookConfig,
+                                    screenModel.viewModel.pageAnim,
+                                    imageStyle,
+                                ),
                             )
                         }
                     },
@@ -1339,16 +1364,6 @@ fun ReaderRoute(
     }
     // endregion
 
-    // 移出书架确认框 (可删源本地书带"删除源文件"勾选)
-    ShelfDeleteConfirmDialog(
-        request = shelfDeleteRequest,
-        onConfirm = { target, deleteOriginal ->
-            shelfDeleteRequest = null
-            // 勾选值已定: 交平台移出记录 + 按勾选删源文件, 完成后退出阅读页
-            confirmShelfDelete(target, deleteOriginal) { navigator.pop() }
-        },
-        onDismiss = { shelfDeleteRequest = null },
-    )
 }
 
 /**
@@ -1450,6 +1465,7 @@ private fun buildLayoutConfig(
     density: Density,
     config: ReadBookConfigShared,
     @PageAnim.Anim pageAnim: Int,
+    imageStyle: String?,
 ): ReadBookViewModelShared.LayoutConfig = with(density) {
     val textSizePx = config.textSize.sp.toPx()
     // 平板/横屏双页（对照原版 ChapterProvider.upLayout 的 doublePageHorizontal 分支）：
@@ -1494,5 +1510,9 @@ private fun buildLayoutConfig(
         titleMode = config.titleMode,
         // 度量侧字体与 ReaderDrawStyle 的 loadReaderFontFamily 同一路径，避免度量/绘制不同字体
         textFontPath = config.textFont,
+        // FULL / DEFAULT 模式图片最大宽限制在 600dp（手机竖屏通常 <600dp 无影响，平板/桌面避免拉成海报墙）
+        maxImageWidthPx = 600.dp.roundToPx(),
+        cssPixelScale = this.density,
+        imageStyle = imageStyle,
     )
 }

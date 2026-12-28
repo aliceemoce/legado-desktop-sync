@@ -36,6 +36,13 @@ object AppConst {
     const val maxSourceOperationTimeLimit = 120_000L
 
     /**
+     * 单源搜索预算 (毫秒), 对齐 Android 原版 SearchModel 的 withTimeout(30_000) 与
+     * HttpHelper 的 read/call 60s。仅在搜索链路 (WebBook.getBookListAwait isSearch=true 安装
+     * SourceSearchBudget) 生效; [timeLimit] 作为普通书源操作上限的语义不变。
+     */
+    const val searchTimeLimit = 30000L
+
+    /**
      * 注入到 evalJS 作用域的变量名白名单。
      * 通过 [io.legado.app.model.analyzeRule.AnalyzeUrl] / [io.legado.app.model.analyzeRule.AnalyzeRule] 的 `variables` 参数注入时，仅允许使用此处声明的键，
      * 防止散落字符串导致拼写错误或难以追踪。

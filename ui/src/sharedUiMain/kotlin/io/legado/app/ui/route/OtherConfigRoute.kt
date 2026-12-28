@@ -160,6 +160,7 @@ fun OtherConfigRoute(
                 platform.pickBookTreeUri { uri, err ->
                     if (err != null) {
                         AppLog.put("书籍保存目录选择器打开失败", err)
+                        Toasters.get().toast(err.message ?: "无法访问所选目录")
                     } else if (uri != null) {
                         pref.putString(PreferKey.defaultBookTreeUri, uri)
                         screenModel.updateBookTreeUriSummary(uri)
@@ -184,6 +185,7 @@ fun OtherConfigRoute(
             showPredictiveBack = platform.predictiveBackSupported,
             showLanguage = platform.languageSwitchSupported,
             onLanguageChange = { platform.applyAppLanguage() },
+            showUpdateChannel = platform.updateChannelSupported,
             showMediaButton = platform.mediaButtonSupported,
             showAudioFocus = platform.audioFocusSupported,
             showProcessText = platform.processTextSupported,
