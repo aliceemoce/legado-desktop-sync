@@ -36,13 +36,15 @@ class DesktopHttpProvider : OkHttpClientProvider, OkHttpProxyClientProvider {
     // - 设了代理的书源请求走 HttpHelper.getProxyClient, 不经本拦截器 (求解引擎不经书源代理)。
     override val okHttpClient: OkHttpClient by lazy {
         val base = io.legado.app.help.http.okHttpClient
-        if (DesktopChallengeEngines.get() == null) {
-            base
-        } else {
-            base.newBuilder()
-                .apply { interceptors().addAll(0, listOf(DesktopCloudflareInterceptor())) }
-                .build()
+        val interceptors = arrayListOf<okhttp3.Interceptor>()
+        // Tengine 等站点 403 + Set-Cookie + JS location.href 挑战: 带 cookie 重发 (桌面 OkHttp 不执行 JS)
+        interceptors.add(DesktopTengineChallengeInterceptor())
+        if (DesktopChallengeEngines.get() != null) {
+            interceptors.add(DesktopCloudflareInterceptor())
         }
+        base.newBuilder()
+            .apply { interceptors().addAll(0, interceptors) }
+            .build()
     }
 
     override fun getProxyClient(proxy: String?): OkHttpClient =
