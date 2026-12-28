@@ -472,33 +472,39 @@ open class AnalyzeUrlCore(
         }
 
     /**
-     * 一次书源操作的总剩余预算: 默认收口为 timeLimit (15s); 搜索链路安装了 [SourceSearchBudget]
-     * 时改用搜索预算 (30s, 对齐 Android 原版)。显式 callTimeout 在 1..上限 内则保留,
-     * 未设/0(不限)/超上限收口为上限。
+     * 一次书源操作的总剩余预算:
+     * - 显式 callTimeout (接口 /searchBook?timeout= 透传) 在 1..maxSourceOperationTimeLimit 内时按显式值;
+     * - 否则取链路预算: 搜索链路 (安装了 SourceSearchBudget) 为 30s (对齐 Android 原版
+     *   SearchModel.withTimeout(30_000)), 其他操作为 timeLimit (15s)。
      */
     private suspend fun <T> withSourceOperationTimeout(block: suspend () -> T): T {
-        val limit = this.coroutineContext[SourceSearchBudget]?.timeoutMillis ?: timeLimit
-        return withSourceRequestTimeout(callTimeout?.takeIf { it in 1..limit } ?: limit, block)
+        val chainLimit = this.coroutineContext[SourceSearchBudget]?.timeoutMillis ?: timeLimit
+        val limit = callTimeout?.takeIf { it in 1..AppConst.maxSourceOperationTimeLimit } ?: chainLimit
+        return withSourceRequestTimeout(limit, block)
     }
 
     private fun getClient(): KmpHttpClient {
         val client = OkHttpProxyClientProviders.get().getProxyClient(proxy)
         val searchBudget = this.coroutineContext[SourceSearchBudget]?.timeoutMillis
         if (readTimeout == null && callTimeout == null && searchBudget == null) return client
-        val limit = searchBudget ?: timeLimit
+        // 预算上限: 显式 callTimeout (接口透传, 1..maxSourceOperationTimeLimit) > 搜索预算 (30s) > timeLimit (15s)
+        val limit = callTimeout?.takeIf { it in 1..AppConst.maxSourceOperationTimeLimit }
+            ?: searchBudget ?: timeLimit
         return client.newBuilder().apply {
-            if (searchBudget != null) {
-                // 搜索链路: 共享 client 默认 read/call 15s 会截断慢站 (原版 HttpHelper 为 read/call 60s),
-                // 按搜索预算放宽本 call 的 read 与整体超时; 非搜索链路不装预算, 行为不变。
-                readTimeout(searchBudget.milliseconds)
-                callTimeout(searchBudget.milliseconds)
+            if (searchBudget != null || callTimeout != null) {
+                // 搜索链路 / 显式 callTimeout: 基础 client 默认 read/call 15s 会截断慢站
+                // (原版 HttpHelper 为 read/call 60s); 按预算放宽本 call 的 read 与整体超时
+                readTimeout(limit.milliseconds)
+                callTimeout(limit.milliseconds)
             }
-            // call 整体上限收口到书源操作上限 (非搜索 timeLimit / 搜索 searchBudget); 显式 callTimeout 更短则保留
             readTimeout?.let {
                 readTimeout(it.milliseconds)
                 callTimeout(limit.milliseconds)
             }
-            callTimeout?.let { callTimeout(it.coerceAtMost(limit).milliseconds) }
+            if (callTimeout != null && callTimeout !in 1..AppConst.maxSourceOperationTimeLimit) {
+                // 显式 0/负值(不限) 保持原语义
+                callTimeout(0.milliseconds)
+            }
         }.build()
     }
 

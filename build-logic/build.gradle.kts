@@ -3,14 +3,14 @@ plugins {
 }
 
 repositories {
-    maven { url = uri("https://maven.aliyun.com/repository/google") }
-    maven { url = uri("https://maven.aliyun.com/repository/central") }
-    maven { url = uri("https://maven.aliyun.com/repository/gradle-plugin") }
-    maven { url = uri("https://maven.aliyun.com/repository/public") }
     google()
     mavenCentral()
     gradlePluginPortal()
     maven("https://maven.eazytec-cloud.com/nexus/repository/maven-public/")
+    maven { url = uri("https://maven.aliyun.com/repository/google") }
+    maven { url = uri("https://maven.aliyun.com/repository/central") }
+    maven { url = uri("https://maven.aliyun.com/repository/gradle-plugin") }
+    maven { url = uri("https://maven.aliyun.com/repository/public") }
 }
 
 group = "io.legado.buildlogic"

@@ -32,6 +32,9 @@ object AppConst {
 
     const val timeLimit = 15000L
 
+    /** 书源单次操作预算上限 (毫秒); 接口显式传 callTimeout 时按此收口, 默认仍为 [timeLimit]。 */
+    const val maxSourceOperationTimeLimit = 120_000L
+
     /**
      * 单源搜索预算 (毫秒), 对齐 Android 原版 SearchModel 的 withTimeout(30_000) 与
      * HttpHelper 的 read/call 60s。仅在搜索链路 (WebBook.getBookListAwait isSearch=true 安装

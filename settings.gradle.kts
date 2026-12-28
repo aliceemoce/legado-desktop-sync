@@ -1,13 +1,15 @@
 pluginManagement {
     includeBuild("build-logic")
     repositories {
+        // 官方源优先: 国内镜像(aliyun gradle-plugin)在 GitHub Actions 出口返回 502,
+        // Gradle 遇到仓库 HTTP 错误会直接判插件解析失败而不再尝试后面的仓库。
+        google()
+        mavenCentral()
+        gradlePluginPortal()
         maven { url = uri("https://maven.aliyun.com/repository/gradle-plugin") }
         maven { url = uri("https://maven.aliyun.com/repository/google") }
         maven { url = uri("https://maven.aliyun.com/repository/central") }
         maven { url = uri("https://jitpack.io") }
-        google()
-        mavenCentral()
-        gradlePluginPortal()
         maven("https://maven.eazytec-cloud.com/nexus/repository/maven-public/")
         mavenLocal()
     }
@@ -34,12 +36,12 @@ dependencyResolutionManagement {
             forRepository { maven("https://repo.clojars.org") }
             filter { includeModule("org.replikativ", "zstd-java") }
         }
+        google()
+        mavenCentral()
         maven { url = uri("https://maven.aliyun.com/repository/google") }
         maven { url = uri("https://maven.aliyun.com/repository/central") }
         maven { url = uri("https://maven.aliyun.com/repository/public") }
         maven { url = uri("https://jitpack.io") }
-        google()
-        mavenCentral()
         maven("https://maven.eazytec-cloud.com/nexus/repository/maven-public/")
         mavenLocal()
     }
