@@ -59,6 +59,11 @@
 # JS 桥经 JavaObjectBridge 按方法名反射调用, 不 keep 时未被 Kotlin 直接调用的成员会被当死代码删除。
 -keep class * implements io.legado.app.help.JsExtensionsCommon { *; }
 
+# data/src/jvmMain 的 android.* JVM 桩类: 书源 jsLib 用 Packages.android.text.TextUtils.isEmpty 等
+# 字符串路径经 QuickJS 反射加载, 静态分析视为未使用 → 不 keep 会被裁掉, 运行时报 "not a function"
+# (yuewen 等源 getDeviceId 的 TextUtils.isEmpty 即此因)。桩类仅十余个, 体积可忽略。
+-keep class android.** { *; }
+
 # 数据实体 (Gson 反射 + Room + JS 访问; data/consumer-rules.pro 已覆盖
 # io.legado.app.data.entities.**, 此处兜底其它包的实体)
 -keep class **.data.entities.** { *; }

@@ -17,6 +17,21 @@ class AnalyzeByJSonPath(json: Any) {
 
     companion object {
 
+        /**
+         * 对齐 Android 端 jayway JsonPath 的路径补全语义: 规则不以 "$"/"@" 开头时 jayway 自动前置 "$.",
+         * 于是 ".title" 实际是 "$..title" (递归下降)。桌面 RJPath 不补全, 原把 ".title" 当 "$.title",
+         * 嵌套数组里的字段取不到 (如 🐧 源 bookList=data.state[*], 书名/作者规则 .title/.author 实际在
+         * items[*] 里)。此处显式补齐以对齐手机行为。
+         */
+        internal fun normalizeRule(rule: String): String {
+            val r = rule.trim()
+            return when {
+                r.startsWith("$") || r.startsWith("@") -> r
+                r.startsWith("[") -> "$" + r
+                else -> "$." + r
+            }
+        }
+
         fun parse(json: Any): JsonElement {
             return when (json) {
                 is JsonElement -> json
@@ -83,7 +98,7 @@ class AnalyzeByJSonPath(json: Any) {
             if (result.isEmpty()) { //st为空，表明无成功替换的内嵌规则
                 try {
                     //保持 jayway read 语义: 单值直接返回, 数组才 joinToString
-                    val results = RJPath.selector(rule).getAll(element)
+                    val results = RJPath.selector(normalizeRule(rule)).getAll(element)
                     result = when {
                         results.isEmpty() -> ""
                         //单值: 不强制套数组, 直接取该元素
@@ -139,7 +154,7 @@ class AnalyzeByJSonPath(json: Any) {
             if (st.isEmpty()) { //st为空，表明无成功替换的内嵌规则
                 try {
                     //保持 jayway read 语义: 单值作为整体加入, 数组才展开逐个加入
-                    val results = RJPath.selector(rule).getAll(element)
+                    val results = RJPath.selector(normalizeRule(rule)).getAll(element)
                     for (r in results) {
                         when (r) {
                             is JsonPrimitive -> result.add(r.content)
@@ -181,7 +196,7 @@ class AnalyzeByJSonPath(json: Any) {
         return try {
             // 对齐 jayway: ctx.read(rule) 直接返回, null 就是 null。
             // 结果保持 JsonElement, 类型转换延迟到 JS 胶水层。
-            RJPath.selector(rule).read(element)
+            RJPath.selector(normalizeRule(rule)).read(element)
         } catch (e: Exception) {
             e.printStackTraceOnDebug()
             null
@@ -197,7 +212,7 @@ class AnalyzeByJSonPath(json: Any) {
         if (rules.size == 1) {
             try {
                 //使用 rules[0] 而非 rule, 避免规则含分隔符残留导致解析失败
-                val elements = RJPath.selector(rules[0]).getAll(element)
+                val elements = RJPath.selector(normalizeRule(rules[0])).getAll(element)
                 val resultList = ArrayList<Any?>()
                 for (item in elements) {
                     when (item) {
