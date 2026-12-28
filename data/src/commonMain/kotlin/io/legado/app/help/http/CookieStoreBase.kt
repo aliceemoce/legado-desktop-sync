@@ -44,7 +44,7 @@ abstract class CookieStoreBase : CookieManagerInterface {
      * 保存cookie到数据库，并同步到内置浏览器
      */
     override fun setCookie(url: String, cookie: String?) {
-        if (!url.startsWith("http")) return
+        if (url.isBlank()) return
         try {
             val domain = NetworkUtils.getSubDomain(url)
             val cookieStr = cookie ?: ""
