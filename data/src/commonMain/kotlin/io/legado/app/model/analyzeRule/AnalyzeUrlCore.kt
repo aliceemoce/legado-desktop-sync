@@ -132,6 +132,16 @@ open class AnalyzeUrlCore(
     val type: String? get() = option?.type
     val serverID: Long? get() = option?.serverID
 
+    // 对齐原版 AnalyzeUrl 的构造字段 key/page/speakText/speakSpeed：原版这几个字段挂在
+    // AnalyzeUrl 实例上，书源 JS 里 `java` 即该实例，可直接写 `java.key`（如 yuewen 源
+    // `QDSign(..., ["keyword=" + java.key, "pageIndex=" + page, ...])`）。桌面版把这些
+    // 改用 variables 映射注入，evalJS 只把它们绑成裸变量 key/page；`java.key` 因 AnalyzeUrlCore
+    // 无同名属性而取到 undefined → 搜索 URL 变成 keyword=undefined。此处按 variables 暴露只读属性。
+    val key: String? get() = variables?.get(AppConst.JsVarName.KEY) as? String
+    val page: Int? get() = (variables?.get(AppConst.JsVarName.PAGE) as? Number)?.toInt()
+    val speakText: String? get() = variables?.get(AppConst.JsVarName.SPEAK_TEXT) as? String
+    val speakSpeed: Int? get() = (variables?.get(AppConst.JsVarName.SPEAK_SPEED) as? Number)?.toInt()
+
     init {
         coroutineContext = coroutineContext.minusKey(ContinuationInterceptor)
         if (baseUrl.isBlank()) baseUrl = source?.getKey() ?: ""
