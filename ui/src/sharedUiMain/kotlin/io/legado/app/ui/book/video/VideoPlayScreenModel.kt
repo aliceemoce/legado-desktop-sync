@@ -13,7 +13,9 @@ import io.legado.app.data.entities.BookSource
 import io.legado.app.data.entities.VideoResolution
 import io.legado.app.help.book.ContentProcessorProviders
 import io.legado.app.help.book.isNotShelf
+import io.legado.app.model.session.sessionCopy
 import io.legado.app.help.config.AppConfigProviders
+import io.legado.app.help.coroutine.IoDispatcher
 import io.legado.app.help.coroutine.mainDispatcher
 import io.legado.app.help.showSourceLogin
 import io.legado.app.help.toast.Toasters
@@ -33,6 +35,7 @@ import io.legado.app.ui.root.screenModelScope
 import io.legado.app.utils.systemCurrentTimeMillis
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -343,7 +346,8 @@ object VideoPlayPlatformProviders {
 
 class VideoPlayScreenModel : ScreenModel {
 
-    private val scope = screenModelScope("视频播放")
+    private val scope = screenModelScope("视频播放", mainDispatcher)
+    private val ioScope = screenModelScope("视频书架", IoDispatcher, parent = scope.coroutineContext[Job])
 
     val shared = VideoPlayViewModelShared(scope = scope)
     var platform by mutableStateOf(VideoPlayPlatformProviders.getOrNull())
@@ -505,8 +509,7 @@ class VideoPlayScreenModel : ScreenModel {
         combine(
             shared.curChapterIndex, shared.chapterSize, shared.loadState, shared.chapterListState,
         ) { index, size, loadState, publishedChapters ->
-            // 返回增量合并函数交给 update{} 原子完成: scope 是线程池, 本收集器与下面的
-            // 分辨率收集器、UI 线程直写并发操作同一个 _state, 非原子读改写会整字段丢更新
+            // 返回增量合并函数交给 update{} 原子完成: 收集器与 UI 直写均以原子 update 合并
             // 共享回显只合入属于当前内容代的值 (旧代目录不得抢回)
             val published = shared.isCurrentContentPublished
             val chapters = if (published) publishedChapters else emptyList()
@@ -552,15 +555,8 @@ class VideoPlayScreenModel : ScreenModel {
                 if (acceptedTarget is VideoPlayTarget.Direct) return@collect
                 val target = VideoPlayTarget.FromBook(ref)
                 val book = ref.asBook()
-                val identity = identityOf(target)
-                if (acceptedIdentity?.sameContent(identity) == true) {
-                    acceptedTarget = target
-                } else {
-                    shared.progressGate().withLockBlocking {
-                        acceptedTarget = target
-                        acceptedIdentity = identity
-                    }
-                }
+                acceptedTarget = target
+                acceptedIdentity = identityOf(target)
                 _state.update {
                     it.copy(
                         bookName = book.name,
@@ -576,13 +572,15 @@ class VideoPlayScreenModel : ScreenModel {
         val book = shared.curBook ?: return
         displayTitleJob?.cancel()
         displayTitleJob = scope.launch {
-            val useReplace = runCatching {
-                AppConfigProviders.get().tocUiUseReplace
-            }.getOrDefault(false) && book.getUseReplaceRule()
-            val replaceRules = runCatching {
-                ContentProcessorProviders.get().getTitleReplaceRules(book)
-            }.getOrNull().orEmpty()
-            val titles = chapters.map { it.getDisplayTitle(replaceRules, useReplace) }
+            val titles = withContext(Dispatchers.Default) {
+                val useReplace = runCatching {
+                    AppConfigProviders.get().tocUiUseReplace
+                }.getOrDefault(false) && book.getUseReplaceRule()
+                val replaceRules = runCatching {
+                    ContentProcessorProviders.get().getTitleReplaceRules(book)
+                }.getOrNull().orEmpty()
+                chapters.map { it.getDisplayTitle(replaceRules, useReplace) }
+            }
             _state.update { it.copy(displayTitles = titles) }
         }
     }
@@ -738,10 +736,8 @@ class VideoPlayScreenModel : ScreenModel {
         locate: ChapterLocate?,
         tocSelection: ChapterSelection?,
     ) {
-        shared.progressGate().withLockBlocking {
-            acceptedTarget = target
-            acceptedIdentity = identity
-        }
+        acceptedTarget = target
+        acceptedIdentity = identity
         // 只作废属于旧目标的待发小窗意图 (SPI 已交入、归新目标的新 token 保留)
         prunePendingAutoPip(identity)
         // 旧内容仍生效时捕获它的进度 (直投不存)
@@ -768,26 +764,20 @@ class VideoPlayScreenModel : ScreenModel {
         // 只保存与当前媒体身份匹配、播放器确实就绪的位置; 拿不到就不写, 避免把零写成进度。
         val (pos, dur) = c.playbackPositionFor(identity) ?: return null
         val atEnd = dur > 0 && pos > dur - 1000L
-        return shared.progressSnapshot {
-            val book = shared.curBook ?: return@progressSnapshot null
-            val chapterUrl = shared.activeChapterUrl ?: return@progressSnapshot null
-            val index = shared.curChapterIndex.value
-            val chapter = shared.chapters.firstOrNull { it.url == chapterUrl }
-                ?: return@progressSnapshot null
-            if (chapter.index != index) return@progressSnapshot null
-            if (shared.videoUrl.value == null) return@progressSnapshot null
-            ChapterProgressSnapshot(
-                book = book,
-                durChapterPos = (if (atEnd) -1L else pos).toInt(),
-                chapter = chapter,
-                chapterUrl = chapterUrl,
-                stillCurrent = { true },
-                resolveCurrentChapter = {
-                    shared.chapters.firstOrNull { it.url == chapterUrl }
-                },
-                gate = shared.progressGate(),
-            )
-        }
+        val book = shared.curBook ?: return null
+        val chapterUrl = shared.activeChapterUrl ?: return null
+        val index = shared.curChapterIndex.value
+        val chapter = shared.chapters.firstOrNull { it.url == chapterUrl } ?: return null
+        if (chapter.index != index) return null
+        if (shared.videoUrl.value == null) return null
+        return ChapterProgressSnapshot(
+            book = book,
+            durChapterPos = (if (atEnd) -1L else pos).toInt(),
+            chapter = chapter,
+            chapterUrl = chapterUrl,
+            resolveCurrentChapter = { shared.chapters.firstOrNull { it.url == chapterUrl } },
+            forHandoff = true,
+        )
     }
 
     fun dispatch(event: VideoPlayUiEvent) {
@@ -1029,15 +1019,17 @@ class VideoPlayScreenModel : ScreenModel {
      * 不再拿 UiState 缓存值当分支判据; 完成回调按平台契约写回 (true=已上架, false=取消上架,
      * **null=下架成功**, 见 BookExtensionsShared.toggleBookshelfCore)。
      */
-    fun onToggleShelf() {
-        val book = shared.curBook ?: return
+    fun onToggleShelf(onFinished: ((Boolean) -> Unit)? = null) {
+        val book = shared.curBook?.sessionCopy() ?: run {
+            onFinished?.invoke(false)
+            return
+        }
         val inShelf = !book.isNotShelf
         PlatformCapabilityProviders.get().toggleBookshelf(
-            book, inShelf, scope = scope, stages = importStages, onComplete = { result ->
-                // null = 下架成功: 上一版只接 true/false → 书已删但星永远亮着,
-                // 再点又是“删一本不存在的书”
+            book, inShelf, scope = ioScope, stages = importStages, onComplete = { result ->
                 val nowInShelf = if (result == null) false else result
                 _state.update { it.copy(inShelf = nowInShelf) }
+                onFinished?.invoke(if (inShelf) result == null else result == true)
             },
             // 上架时把已装载的目录一并落库 (对照原 addToBookshelf), 否则进阅读页要回源再拉一次
             chapters = shared.chapters,

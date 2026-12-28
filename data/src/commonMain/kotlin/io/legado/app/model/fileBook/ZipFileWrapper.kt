@@ -3,26 +3,22 @@ package io.legado.app.model.fileBook
 import io.legado.app.utils.InputStream
 
 /**
- * zip 容器统一读取面 (commonMain 下沉版, 四端共用)。
+ * zip 容器统一读取面 (commonMain, 四端共用)。
  *
- * 原契约在 jvmAndAndroidMain, 依赖 `java.io.InputStream` 与 `java.util.Enumeration`
- * 两个 JVM 类型, 故 iOS/鸿蒙无法实现, [CbzFile] 也就无法下沉 —— 表现为这两端
- * "本地 cbz 漫画" 一律抛 [io.legado.app.model.fileBook.NativeFileBookAccessor] 的
- * UnsupportedFileBook。本文件改用跨平台门面:
- * - `java.io.InputStream` → [io.legado.app.utils.InputStream] (expect/actual, 已有)
- * - `java.util.Enumeration<out ZipEntry>` → `List<ZipEntry>` (调用方本就 asSequence/toList)
+ * - `java.io.InputStream` → [io.legado.app.utils.InputStream] (expect/actual)
+ * - `java.util.Enumeration<out ZipEntry>` → `List<ZipEntry>`
  *
  * 实现由各端注册的 [ZipFileWrapperFactory] 创建:
  * - Android: ContentZipWrapper (content:// PFD) / LocalZipWrapper (file 路径)
  * - 桌面: DesktopZipFileWrapperFactory (LocalZipWrapper / RemoteZipWrapper)
- * - iOS / 鸿蒙: NativeZipFileWrapperFactory (RemoteZipCore 解析本地 cbz)
+ * - iOS / 鸿蒙: NativeZipFileWrapperFactory (RemoteZipCore 解析本地 .cbz/.zip/.epub)
  */
 interface ZipFileWrapper {
 
     /** 按条目名取条目元数据; 不存在返回 null。 */
     fun getEntry(name: String): ZipEntry?
 
-    /** 打开条目内容流 (调用方负责 close); 条目缺失或解码失败返回 null。 */
+    /** 打开条目内容流 (调用方负责 close); 条目不存在返回 null, 已找到但解压/读取失败抛出异常。 */
     fun getInputStream(entry: ZipEntry): InputStream?
 
     /**

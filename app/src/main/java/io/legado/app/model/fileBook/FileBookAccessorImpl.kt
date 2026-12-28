@@ -1,5 +1,6 @@
 package io.legado.app.model.fileBook
 
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
@@ -20,8 +21,6 @@ import io.legado.app.help.book.BookHelp
 import io.legado.app.help.copyToFileAtomically
 import io.legado.app.help.book.LocalBookLocators
 import io.legado.app.help.book.addType
-import io.legado.app.help.book.getArchiveUri
-import io.legado.app.help.book.getRemoteUrl
 import io.legado.app.help.writeBytesAtomically
 import io.legado.app.help.book.isEpub
 import io.legado.app.help.book.isImage
@@ -108,41 +107,15 @@ object FileBookAccessorImpl : FileBookAccessor {
      *
      * 走 Uri.inputStream(appCtx), 失败回退 importFromArchive / downloadRemoteBook。
      */
-    override fun getBookInputStream(book: Book, parent: Job?): InputStream {
-        val ref = LocalBookLocators.get().getReadableFileRef(book) ?: book.bookUrl
-        val uri = ref.parseToUri()
-        val inputStream = uri.inputStream(App.instance).getOrNull() ?: let {
-            val localArchiveUri = book.getArchiveUri()
-            val webDavUrl = book.getRemoteUrl()
-            if (localArchiveUri != null) {
-                // 重新导入对应的压缩包
-                importFromArchive(localArchiveUri.toString(), book.originName, parent) {
-                    it.contains(book.originName)
-                }.firstOrNull()?.let {
-                    getBookInputStream(it, parent)
-                }
-            } else if (webDavUrl != null && downloadRemoteBookBlocking(book, parent)) {
-                // 下载远程链接 (阻塞叶子: 父门由调用方给的请求 Job 决定)
-                getBookInputStream(book, parent)
-            } else {
-                null
-            }
-        }
-        if (inputStream != null) return inputStream
-        throw FileNotFoundException("${uri.path} 文件不存在")
-    }
-
-    /**
-     * 同步叶子的下载回退: 本方法要返回 InputStream, 只能阻塞等下载完成。
-     *
-     * 阻塞形态不变, 但**不**自建无父作用域: [parent] 是本页真实请求 Job (取消即停下这次回退),
-     * 没有可归属的请求时 (纯解析入口) 传 null, 本叶自己当根, 不去借页面外的 Job。
-     * [FileBook.downloadRemoteBook] 本身是挂起函数, 挂起链一律直接调它, 不走这条。
-     */
-    private fun downloadRemoteBookBlocking(book: Book, parent: Job?): Boolean =
-        runBlocking(parent ?: kotlin.coroutines.EmptyCoroutineContext) {
-            FileBook.downloadRemoteBook(book)
-        }
+    override fun getBookInputStream(book: Book, parent: Job?): InputStream =
+        openBookInputStreamWithFallbacks(
+            book = book,
+            parent = parent,
+            openLocal = { b ->
+                val ref = LocalBookLocators.get().getReadableFileRef(b) ?: b.bookUrl
+                ref.parseToUri().inputStream(App.instance).getOrThrow()
+            },
+        )
 
     /** 获取书籍文件最后修改时间 (原 BaseFileBook.getLastModified 默认实现)。 */
     override fun getLastModified(book: Book): Result<Long> {
@@ -310,6 +283,68 @@ object FileBookAccessorImpl : FileBookAccessor {
 
     /** 导入本地文件 (原 `FileBook.importLocalFile(Uri)`)。Uri 传 String 形式。 */
     override fun importLocalFile(uriStr: String): Book = importLocalFile(uriStr, null)
+
+    override suspend fun openTemporaryLocalFile(uriStr: String, parent: Job?): Book {
+        val fileDoc = FileDoc.fromUri(uriStr.toUri(), false)
+        return FileBookLocalImportShared.openTemporaryLocalFile(
+            accessor = this,
+            fileName = fileDoc.name,
+            size = fileDoc.size,
+            lastModified = fileDoc.lastModified,
+            storedRef = fileDoc.uri.toString(),
+        )
+    }
+
+    override suspend fun persistTransientBookIfNeeded(book: Book, parent: Job?): Book {
+        val needsPersist = when {
+            TempBookPersistence.isStagedTemporary(book.bookUrl) -> true
+            book.bookUrl.isContentScheme() -> {
+                val uri = book.bookUrl.toUri()
+                val cr = App.instance.contentResolver
+                val alreadyPersisted = cr.persistedUriPermissions.any {
+                    it.uri == uri && it.isReadPermission
+                }
+                if (alreadyPersisted) {
+                    false
+                } else {
+                    try {
+                        cr.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        false
+                    } catch (_: SecurityException) {
+                        true
+                    }
+                }
+            }
+            else -> false
+        }
+        if (!needsPersist) return book
+
+        val srcDoc = FileDoc.fromUri(book.bookUrl.toUri(), false)
+        val fileName = book.originName.ifBlank { srcDoc.name }
+        val newRef = if (!AppConfig.defaultBookTreeUri.isNullOrBlank()) {
+            try {
+                FileBookRemoteImportShared.requireNoDuplicateBeforeSave(fileName)
+                srcDoc.openInputStream().getOrThrow().use { input ->
+                    saveBookFile(input, fileName, parent)
+                }
+            } catch (_: InvalidBooksDirException) {
+                persistStreamToPrivateDir(srcDoc, fileName, parent)
+            } catch (_: SecurityException) {
+                persistStreamToPrivateDir(srcDoc, fileName, parent)
+            }
+        } else {
+            persistStreamToPrivateDir(srcDoc, fileName, parent)
+        }
+        return book.copy(bookUrl = newRef, origin = newRef)
+    }
+
+    private fun persistStreamToPrivateDir(srcDoc: FileDoc, fileName: String, parent: Job?): String {
+        val target = TempBookPersistence.newPersistentTargetPath(fileName)
+        srcDoc.openInputStream().getOrThrow().use { input ->
+            copyToFileAtomically(target, input, parent)
+        }
+        return Uri.fromFile(File(target)).toString()
+    }
 
     override fun importLocalFile(uriStr: String, parent: kotlinx.coroutines.Job?): Book {
         return importLocalFile(FileDoc.fromUri(uriStr.toUri(), false), parent)

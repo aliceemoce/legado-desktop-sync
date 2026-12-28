@@ -1,6 +1,5 @@
 package io.legado.desktop.help.book
 
-import io.legado.app.constant.AppLog
 import io.legado.app.constant.BookType
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.REMOTE_ARCHIVE_META_VARIABLE
@@ -12,13 +11,14 @@ import io.legado.app.model.fileBook.LocalZipWrapper
 import io.legado.app.model.fileBook.RangedSource
 import io.legado.app.model.fileBook.RemoteZipWrapper
 import io.legado.app.model.fileBook.ZipFileWrapperFactory
+import kotlinx.coroutines.runBlocking
 
 /**
  * [ZipFileWrapperFactory] 桌面 JVM 实现。
  *
  * 分派对齐 app 端 `ZipFileWrappers.create`:
  * - `webdav::` / `http(s)://` → [RemoteZipWrapper] (WebDAV 范围读取, 不全量下载)
- * - 本地 .cbz / .zip → [LocalZipWrapper]
+ * - 本地 .cbz / .zip / .epub → [LocalZipWrapper]
  *
  * # bookUrl 解析
  * 本地路径经 [LocalBookLocators.get().getReadableFileRef] 解析: 先按 bookUrl 取路径,
@@ -32,26 +32,24 @@ import io.legado.app.model.fileBook.ZipFileWrapperFactory
 object DesktopZipFileWrapperFactory : ZipFileWrapperFactory {
 
     override fun create(book: Book): ZipFileWrapperFactory.CreateResult? {
-        return runCatching {
-            if (book.bookUrl.startsWith(BookType.webDavTag) || book.bookUrl.startsWith("http")) {
-                return@runCatching createRemote(book)
-            }
-            val path = LocalBookLocators.get().getReadableFileRef(book) ?: return null
-            val lowerPath = path.lowercase()
-            when {
-                lowerPath.endsWith(".cbz") || lowerPath.endsWith(".zip") ->
-                    ZipFileWrapperFactory.CreateResult(LocalZipWrapper(java.io.File(path)))
+        if (book.bookUrl.startsWith(BookType.webDavTag) || book.bookUrl.startsWith("http")) {
+            return createRemote(book)
+        }
+        val path = LocalBookLocators.get().getReadableFileRef(book) ?: return null
+        return when {
+            listOf(book.originName, path).any { name ->
+                name.lowercase().let { it.endsWith(".cbz") || it.endsWith(".zip") || it.endsWith(".epub") }
+            } -> ZipFileWrapperFactory.CreateResult(LocalZipWrapper(java.io.File(path)))
 
-                else -> null
-            }
-        }.onFailure { AppLog.put("读取Cbz文件失败\n${it.localizedMessage}", it) }.getOrNull()
+            else -> null
+        }
     }
 
     /** 远程 cbz: 从 book.variable("cbz:") + wordCount 恢复 zip 元数据, 避免每次重新探测中央目录。 */
     private fun createRemote(book: Book): ZipFileWrapperFactory.CreateResult {
         val url = book.getRemoteUrl() ?: book.bookUrl
         // 带 serverID 的路径按该服务器解析 (失败原样抛出); 只有无 serverID 才回落默认配置
-        val webdav = AppWebDavShared.webDavForPath(url)
+        val webdav = runBlocking { AppWebDavShared.webDavForPathAwait(url) }
             ?: throw WebDavException("No Auth")
         var eocd = 0L
         var central = 0L

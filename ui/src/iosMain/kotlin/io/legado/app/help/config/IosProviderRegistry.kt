@@ -20,7 +20,7 @@ import io.legado.app.help.file.registerNativeFileDownloader
 import io.legado.app.help.http.registerIosBackstageWebView
 import io.legado.app.help.http.registerIosChallengeSolver
 import io.legado.app.help.image.IosImageOps
-import io.legado.app.help.image.NativeBitmapProvider
+import io.legado.app.help.image.SharedBitmapProvider
 import io.legado.app.help.image.registerIosBookImageLoader
 import io.legado.app.help.image.registerReaderImageResolver
 import io.legado.app.help.log.registerNativeAppLogHost
@@ -48,6 +48,8 @@ import io.legado.app.help.toast.registerIosToaster
 import io.legado.app.help.tts.IosHttpTtsPlayer
 import io.legado.app.help.tts.TtsEngineProvider
 import io.legado.app.help.tts.registerIosSystemTtsEngine
+import io.legado.app.help.update.UpdatePlatform
+import io.legado.app.help.update.registerNativeAppUpdate
 import io.legado.app.help.ui.registerIosOpenUrlProvider
 import io.legado.app.help.ui.registerNativeUserAgentProvider
 import io.legado.app.model.fileBook.BitmapProviders
@@ -60,6 +62,7 @@ import io.legado.app.model.registerNativeCacheBookCallback
 import io.legado.app.model.script.registerNativeJsEngines
 import io.legado.app.model.webBook.registerNativeWebBookProviders
 import io.legado.app.ui.IosNotificationPublisher
+import io.legado.app.ui.IosPlatformCapabilities
 import io.legado.app.ui.IosShareInbox
 import io.legado.app.ui.book.changesource.registerNativeChangeBookSourcePlatform
 import io.legado.app.ui.book.manage.registerNativeBookshelfManagePlatform
@@ -253,11 +256,11 @@ fun registerIosProviders() {
     // 须在任何书源请求之前)
     registerIosChallengeSolver()
 
-    // 7.5 BitmapProvider (CbzFile/EpubFile 封面提取用, 委托 IosImageOps 的 UIImage 解码/编码)
+    // 7.5 BitmapProvider (CbzFile/EpubFile 封面提取用, 四端共用 SharedBitmapProvider)
     // 必须在任何封面提取调用之前 (BitmapProviders 未注册时 get() 抛 IllegalStateException)
-    BitmapProviders.register(NativeBitmapProvider(IosImageOps))
+    BitmapProviders.register(SharedBitmapProvider)
 
-    // 7.6 本地书 accessor + cbz 容器工厂 (FileBookProviders: epub 走 nativeMain EpubFile,
+    // 7.6 本地书 accessor + 容器工厂 (FileBookProviders: epub 走 commonMain EpubFile,
     // cbz 走 commonMain CbzFile + NativeZipFileWrapperFactory, pdf 走 commonMain PdfFileShared,
     // 其渲染后端经 PDF 渲染后端注册, 见下方屏幕尺寸 provider 之后的那条)
     // iOS 额外包一层 security-scoped 授权装饰器 (外部目录书籍文件需授权才能读)
@@ -329,6 +332,9 @@ fun registerIosProviders() {
     // 但 ReadBookStateProviders 还被 Book.delete 消费 (删除正在阅读的书时清理阅读状态),
     // 故本注册保留
     registerNativeBookControllerProviders()
+
+    // 更新检测环境 (GitHub Release, 只检测不下载)
+    registerNativeAppUpdate(UpdatePlatform.IOS) { IosPlatformCapabilities.getAppVersionName() }
 
     // 缓存书籍后台续跑 (退后台收尾窗口 + BGProcessingTask 链式续约, 实现见 core iosMain
     // help/service/IosBackgroundTasks.kt)。BGTaskScheduler 的 registerForTaskWithIdentifier

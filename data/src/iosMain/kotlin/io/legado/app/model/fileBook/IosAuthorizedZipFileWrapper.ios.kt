@@ -1,6 +1,5 @@
 package io.legado.app.model.fileBook
 
-import io.legado.app.constant.AppLog
 import io.legado.app.constant.BookType
 import io.legado.app.constant.DirUsage
 import io.legado.app.data.entities.Book
@@ -17,16 +16,16 @@ import okio.Path.Companion.toPath
 import okio.use
 
 /**
- * iOS 本地 cbz 的 [ZipFileWrapper]: 与 nativeMain [NativeZipFileWrapper] 同一套
+ * iOS 本地 cbz/epub 的 [ZipFileWrapper]: 与 nativeMain [NativeZipFileWrapper] 同一套
  * [RemoteZipCore] 纯 Kotlin zip 解析, 但每次按需读区间都在 security-scoped 授权内进行。
  *
  * # 为什么需要
- * 用户授权的 cbz 在应用容器之外, [RemoteZipCore] 会按需读 EOCD / 中央目录 / 条目数据三段区间,
+ * 用户授权的 cbz/epub 在应用容器之外, [RemoteZipCore] 会按需读 EOCD / 中央目录 / 条目数据三段区间,
  * 这些读取必须持有 security scope 才成功。授权由 [IosSecurityScopedStorage.withAccess] 逐段起停,
  * 不与 wrapper 生命周期绑定 (漫画页可能间隔很久才翻下一页, 长期持 scope 等于把授权挂到进程上)。
  * [path] 保存书籍的稳定引用; 每次长度读取与区间读都按稳定引用申请授权与协调。
  *
- * 沙盒内 cbz 由授权层自动放行, 行为与 nativeMain 实现一致。
+ * 沙盒内 cbz/epub 由授权层自动放行, 行为与 nativeMain 实现一致。
  */
 internal class IosAuthorizedZipFileWrapper(private val path: String) : ZipFileWrapper {
 
@@ -46,12 +45,10 @@ internal class IosAuthorizedZipFileWrapper(private val path: String) : ZipFileWr
 
     override fun getEntry(name: String): ZipEntry? = meta()[name]?.entry
 
-    override fun getInputStream(entry: ZipEntry): InputStream? = runCatching {
+    override fun getInputStream(entry: ZipEntry): InputStream? {
         val m = meta()[entry.name] ?: return null
-        core.readDecompressed(m).toInputStream()
-    }.onFailure {
-        AppLog.put("读取cbz条目失败: ${entry.name}\n${it.message}", it)
-    }.getOrNull()
+        return core.readDecompressed(m).toInputStream()
+    }
 
     override fun entries(): List<ZipEntry> = meta().values.map { it.entry }
 
@@ -89,7 +86,7 @@ private fun <T> withZipFileAccess(path: String, block: (String) -> T): T =
 
 /**
  * iOS [ZipFileWrapperFactory]: 远程分支复用 nativeMain [NativeZipFileWrapperFactory] (WebDav 范围读
- * 与沙盒内 cbz 都不涉及 security scope), 仅本地路径分支换成授权内读区间的
+ * 与沙盒内 cbz/epub 都不涉及 security scope), 仅本地路径分支换成授权内读区间的
  * [IosAuthorizedZipFileWrapper]。
  */
 class IosZipFileWrapperFactory : ZipFileWrapperFactory {
@@ -104,11 +101,10 @@ class IosZipFileWrapperFactory : ZipFileWrapperFactory {
         // wrapper 只保存稳定引用; 存在性探测在本次授权协调内进行, 不返回协调路径
         val path = LocalBookLocators.get().getReadableFileRef(book)
             ?: resolveLocalFile(url).path
-        val lower = path.lowercase()
-        if (!lower.endsWith(".cbz") && !lower.endsWith(".zip")) return null
-        val exists = runCatching {
-            withZipFileAccess(path) { File(it).isFile }
-        }.getOrDefault(false)
+        if (listOf(book.originName, path).none { name ->
+                name.lowercase().let { it.endsWith(".cbz") || it.endsWith(".zip") || it.endsWith(".epub") }
+            }) return null
+        val exists = withZipFileAccess(path) { File(it).isFile }
         if (!exists) return null
         return ZipFileWrapperFactory.CreateResult(IosAuthorizedZipFileWrapper(path))
     }

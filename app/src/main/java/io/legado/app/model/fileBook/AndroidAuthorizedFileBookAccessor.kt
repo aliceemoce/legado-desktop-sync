@@ -74,6 +74,16 @@ class AndroidAuthorizedFileBookAccessor(
         return delegate.importLocalFile(uriStr, parent)
     }
 
+    override suspend fun openTemporaryLocalFile(uriStr: String, parent: kotlinx.coroutines.Job?): Book {
+        AndroidDirAuthorizations.ensureBookFileUsage(uriStr)
+        return delegate.openTemporaryLocalFile(uriStr, parent)
+    }
+
+    override suspend fun persistTransientBookIfNeeded(book: Book, parent: Job?): Book {
+        AndroidDirAuthorizations.ensureBookFileUsage(book)
+        return delegate.persistTransientBookIfNeeded(book, parent)
+    }
+
     override fun importFromArchive(
         archiveFileUri: String,
         saveFileName: String?,

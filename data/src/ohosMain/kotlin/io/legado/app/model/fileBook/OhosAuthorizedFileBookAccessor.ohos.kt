@@ -66,7 +66,7 @@ object OhosTransientFileAccess {
  * 沙盒内文件 ({filesDir}/books 导入副本) 不在授权集合内, 直接放行。
  *
  * 读子书时文件已不在 (压缩包被移走/改名) 则按压缩包名找回原压缩包重新解压后打开
- * (见 [reopenFromArchive])。
+ * (见 [openBookInputStreamWithFallbacks])。
  *
  * 远程书导入 / 合并在线信息 / 远端下载的编排在 [FileBookRemoteImportShared] (四端共用),
  * 它每次都经 [FileBookProviders.get] 取实现落盘, 故写盘点全部回到本装饰器。
@@ -75,13 +75,16 @@ class OhosAuthorizedFileBookAccessor(
     private val delegate: NativeFileBookAccessor = NativeFileBookAccessor(),
 ) : FileBookAccessor by delegate {
 
-    override fun getBookInputStream(book: Book, parent: Job?): InputStream {
-        val opened = runCatching { withActivation(book) { delegate.getBookInputStream(book, parent) } }
-        opened.getOrNull()?.let { return it }
-        // 书文件读不到 (文件被删/授权失效): 按压缩包名找回原压缩包重新解压 (对照原版, 见 [reopenFromArchive])
-        reopenFromArchive(book, parent)?.let { return it }
-        throw opened.exceptionOrNull()!!
-    }
+    /**
+     * 四端共用回退链 (本地授权读取 → 按压缩包名重新解包 → WebDav 下载后重开)。
+     * 每步授权都挂在本次真正会读写的路径上。
+     */
+    override fun getBookInputStream(book: Book, parent: Job?): InputStream =
+        openBookInputStreamWithFallbacks(
+            book = book,
+            parent = parent,
+            openLocal = { b -> withActivation(b) { delegate.getBookInputStream(b, parent) } },
+        )
 
     override fun getLastModified(book: Book): Result<Long> = runCatching {
         withActivation(book) { delegate.getLastModified(book).getOrThrow() }
@@ -141,6 +144,32 @@ class OhosAuthorizedFileBookAccessor(
         withActivation(resolveLocalFile(uriStr).path) {
             withSaveDirActivation { delegate.importLocalFile(uriStr, parent) }
         }
+
+    override suspend fun openTemporaryLocalFile(uriStr: String, parent: kotlinx.coroutines.Job?): Book {
+        ensureActivated(resolveLocalFile(uriStr).path)
+        return delegate.openTemporaryLocalFile(uriStr, parent)
+    }
+
+    override suspend fun persistTransientBookIfNeeded(book: Book, parent: kotlinx.coroutines.Job?): Book {
+        if (!book.bookUrl.startsWith("file:")) return book
+        val src = resolveLocalFile(book.bookUrl)
+        if (!TempBookPersistence.isStagedTemporary(book.bookUrl) &&
+            !OhosTransientFileAccess.covers(src.path)
+        ) {
+            return book
+        }
+        val fileName = book.originName.ifBlank { src.name }
+        val durable = TempBookPersistence.persist(src.path, fileName, parent)
+        val newRef = "file://" + File(durable).absolutePath
+        return book.copy(bookUrl = newRef, origin = newRef)
+    }
+
+    override fun releaseTransientBook(book: Book) {
+        delegate.releaseTransientBook(book)
+        if (book.bookUrl.startsWith("file:")) {
+            OhosTransientFileAccess.forget(resolveLocalFile(book.bookUrl).path)
+        }
+    }
 
     override fun importFromArchive(
         archiveFileUri: String,
@@ -221,11 +250,14 @@ class OhosAuthorizedFileBookAccessor(
         return delegate.saveBookFile(File(filePath).inputStream(), fileName)
     }
 
-    private fun <T> withActivation(path: String, block: () -> T): T {
-        // 系统投递的文件只有临时读许可: 本次进程内直接读, 不做持久授权激活 (激活必然被拒)
+    private fun ensureActivated(path: String) {
         if (!OhosTransientFileAccess.covers(path)) {
             OhosDirAuthorizations.ensureActivatedFor(path, DirUsage.BookTree)
         }
+    }
+
+    private fun <T> withActivation(path: String, block: () -> T): T {
+        ensureActivated(path)
         return block()
     }
 

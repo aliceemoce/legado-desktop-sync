@@ -10,6 +10,8 @@ import android.content.pm.ActivityInfo
 import android.content.pm.ApplicationInfo
 import android.content.res.Configuration
 import android.os.Build
+import com.google.android.gms.net.CronetProviderInstaller
+import com.google.android.gms.tasks.Tasks
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import io.legado.app.base.AppContextWrapper
@@ -60,6 +62,7 @@ import io.legado.app.help.file.registerAndroidAppFilesDir
 import io.legado.app.help.file.registerAndroidFileDownloader
 import io.legado.app.help.http.Cronet
 import io.legado.app.help.http.ObsoleteUrlFactory
+import io.legado.app.help.http.OkHttpClientProviders
 import io.legado.app.help.http.okHttpClient
 import io.legado.app.help.http.registerAndroidBackstageWebView
 import io.legado.app.help.http.registerAndroidCookieStoreProvider
@@ -87,7 +90,6 @@ import io.legado.app.model.BookCoverShared
 import io.legado.app.model.CacheBook
 import io.legado.app.model.fileBook.registerAndroidAuthorizedFileBookAccessor
 import io.legado.app.model.fileBook.registerAndroidFileBookProviders
-import io.legado.app.model.fileBook.registerEpubApplicationContext
 import io.legado.app.model.manga.JvmMangaPluginImageFetcher
 import io.legado.app.model.registerAndroidAudioPlayProviders
 import io.legado.app.model.registerAndroidReadBookPlatform
@@ -128,6 +130,7 @@ import io.legado.app.web.utils.registerAndroidWebStrings
 import io.legado.app.web.utils.registerComposeWebAssetSource
 import kotlinx.coroutines.launch
 import java.net.URL
+import java.util.concurrent.TimeUnit
 
 class App : Application() {
 
@@ -170,10 +173,6 @@ class App : Application() {
         }
         // 注册 commonMain 的 Toasters actual (AndroidToaster), 供下沉业务调用 Toasters.get().toast()
         registerAndroidToaster(this)
-        // 注册 EpubFile androidMain 的 ApplicationContext, 供 LocalEpubResource android actual
-        // 打开 content scheme 本地书籍 (contentResolver.openFileDescriptor); 未注册时
-        // content scheme 路径返回 null (PFD 获取失败, EpubFile 记录错误日志)
-        registerEpubApplicationContext(this)
         registerAndroidAppFilesDir(instance)
         CompatPacks.register(AndroidCompatPackPlatform(this))
         // 注册真实屏幕尺寸 context (含状态栏的全屏, 供壁纸/启动图烘焙取全屏比例; 与内容区
@@ -284,7 +283,7 @@ class App : Application() {
         // 须在任何 WebServerManager.start()/stop() 之前注册 (用户触发 Web 服务开关时)
         registerAndroidWebServerPlatform { WebService.serve() }
         registerComposeWebAssetSource()
-        registerAndroidWebStrings(androidAppString("cannot_empty"))
+        registerAndroidWebStrings { androidAppString("cannot_empty") }
         // 注册 AudioPlay 平台 provider (commonMain AudioPlayShared 调用
         // AudioPlayCommanders 派发 Service 命令,
         // 须在 registerAndroidWebBookProviders 之后, 因 AudioPlayShared 依赖 AppDbProviders)
@@ -342,7 +341,7 @@ class App : Application() {
         registerActivityLifecycleCallbacks(LifecycleHelp)
         defaultSharedPreferences.registerOnSharedPreferenceChangeListener(AppConfig)
         // jsoup-compat 复用宿主共享 OkHttpClient,继承 CookieJar/限流/Cronet 拦截器
-        org.jsoup.Jsoup.clientFactory = { okHttpClient }
+        org.jsoup.Jsoup.clientFactory = { OkHttpClientProviders.get().okHttpClient }
         Coroutine.async {
             LogUtils.init(this@App)
             LogUtils.d("App", "onCreate")
@@ -362,18 +361,20 @@ class App : Application() {
             DispatchersMonitor.init()
         }
         Coroutine.async {
-            if (AppConfig.isCronet) {
-                Cronet.preDownload(null)
-                // 尝试初始化 GMS Cronet Provider
-                try {
-                    val installer =
-                        Class.forName("com.google.android.gms.net.CronetProviderInstaller")
-                    installer.getMethod("installWithSharedLibrary", Context::class.java)
-                        .invoke(null, this@App)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Throwable) {
-                    LogUtils.d("App", "GMS Cronet not available: ${e.message}")
+            launch {
+                if (AppConfig.isCronet) {
+                    // 先等 GMS Provider 安装结果再 preDownload, 避免外部引擎未就绪就锁死初始化结果
+                    try {
+                        val task = CronetProviderInstaller.installProvider(this@App)
+                        Tasks.await(task, 10L, TimeUnit.SECONDS)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                    } catch (e: Throwable) {
+                        LogUtils.d("App", "GMS Cronet not available: ${e.message}")
+                    }
+                    Cronet.preDownload(null)
                 }
             }
             // 注册 CookieStoreProvider / CookieJarBridge 已上移 onCreate 同步段 (见前文)

@@ -58,13 +58,13 @@ class FileAssociationViewModel {
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        throw NoStackTraceException("无法打开文件\n${e.localizedMessage}")
+        throw NoStackTraceException("无法打开文件\n${e.localizedMessage}").apply { initCause(e) }
     }
 
     private fun dispatch(fileDoc: FileDoc): DispatchOutcome {
         // JSON 判定与全文共用一次流: 探测后重开再读会让 JSON 内容过两遍, 不可寻址源两次打开
         // 还可能取到不同内容; 中途读取失败如实上抛 (执行器按"无法打开文件"呈现), 不降级为不支持
-        val jsonText = fileDoc.openInputStream().getOrNull().readJsonCandidateText()
+        val jsonText = fileDoc.openInputStream().getOrThrow().readJsonCandidateText()
         if (jsonText != null) {
             return DispatchOutcome.Json(detectJsonType(jsonText)?.toDeepLinkImportType(), jsonText)
         }
@@ -77,4 +77,8 @@ class FileAssociationViewModel {
     /** 单本导入落库 (调用方已在 IO 上)。 */
     fun importBook(uri: Uri, parent: kotlinx.coroutines.Job? = null): Book =
         FileBook.importLocalFile(uri.toString(), parent)
+
+    /** 外部打开: 若同书址已在书架直接返回在架书, 否则以未入架临时书构造 (调用方已在 IO 上)。 */
+    suspend fun openTemporaryBook(uri: Uri, parent: kotlinx.coroutines.Job? = null): Book =
+        FileBook.openTemporaryLocalFile(uri.toString(), parent)
 }

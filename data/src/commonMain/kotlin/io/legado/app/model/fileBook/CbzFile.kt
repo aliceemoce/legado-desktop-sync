@@ -15,6 +15,7 @@ import io.legado.app.utils.AlphanumComparator
 import io.legado.app.utils.EncodingDetect
 import io.legado.app.utils.File
 import io.legado.app.utils.GSON
+import io.legado.app.utils.HtmlFormatter
 import io.legado.app.utils.fromJsonObject
 import io.legado.app.utils.ignoreError
 import io.legado.app.utils.readAllAndClose
@@ -22,6 +23,7 @@ import io.legado.app.utils.textCharsetCodec
 import io.legado.app.utils.toJson
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
+import kotlinx.coroutines.CancellationException
 import kotlin.concurrent.Volatile
 
 /**
@@ -32,8 +34,8 @@ import kotlin.concurrent.Volatile
  * 而不是在 native 另写一份重复实现。
  *
  * # 平台差异的收敛方式 (全部走既有 provider/门面, 无 expect/actual 分叉)
- * - `android.graphics.Bitmap` / `BitmapFactory` → [BitmapProviders] (app: BitmapFactory;
- *   桌面: Skia; native: UIImage / PixelMap)
+ * - `android.graphics.Bitmap` / `BitmapFactory` → [BitmapProviders] (四端统一
+ *   `SharedBitmapProvider`: 栅格采样解码 / SVG 兜底渲染后转码 JPEG)
  * - `android.os.ParcelFileDescriptor` → [ZipFileWrapperFactory.CreateResult.closeable]
  *   (`AutoCloseable`, 兼容 PFD 与 native 资源)
  * - `BookHelp.cachePath` / `FileBook.getCoverPath` → [BookHelpProviders]
@@ -100,11 +102,13 @@ class CbzFile(var book: Book) {
     private var closeable: AutoCloseable? = null
 
     @Volatile
-    private var zipFile: ZipFileWrapper? = null
-        get() = field ?: synchronized(instanceLock) {
-            field ?: ZipFileWrapperFactoryProviders.get().create(book)?.let { result ->
+    private var zipFileCache: ZipFileWrapper? = null
+
+    private val zipFile: ZipFileWrapper?
+        get() = zipFileCache ?: synchronized(instanceLock) {
+            zipFileCache ?: ZipFileWrapperFactoryProviders.get().create(book)?.let { result ->
                 closeable = result.closeable
-                result.wrapper.also { field = it }
+                result.wrapper.also { zipFileCache = it }
             }
         }
 
@@ -146,12 +150,9 @@ class CbzFile(var book: Book) {
         } else {
 
             zf?.run {
-                runCatching {
-                    entries().asSequence().filter {
-                        !it.isDirectory && AppPattern.imgFileRegex.matches(it.name)
-                    }.sortedWith(compareBy(AlphanumComparator) { it.name }).toList()
-                }.onFailure { AppLog.put("读取Cbz图片列表失败\n${it.message}", it) }
-                    .getOrNull()
+                entries().asSequence().filter {
+                    !it.isDirectory && AppPattern.imgFileRegex.matches(it.name)
+                }.sortedWith(compareBy(AlphanumComparator) { it.name }).toList()
             }?.also { entries ->
                 saveCache(cachePath, entries)
             }
@@ -195,43 +196,51 @@ class CbzFile(var book: Book) {
     }
 
     fun close() = synchronized(instanceLock) {
-        zipFile?.close()
+        ignoreError { zipFileCache?.close() }
         ignoreError { closeable?.close() }
-        zipFile = null
+        zipFileCache = null
         closeable = null
         imageEntries = null
         imageEntriesByChapter = null
     }
 
     private fun upBookInfo() {
-        val zf = zipFile ?: run { eFile = null; book.intro = "书籍导入异常"; return }
-        if (book.coverUrl.isNullOrEmpty()) book.coverUrl = BookHelpProviders.get().getCoverPath(book.bookUrl)
-        if (book.name.isBlank()) book.name = book.originName.substringBeforeLast(".")
-        if (book.charset.isNullOrEmpty()) book.charset = getZipCharsetName()
+        try {
+            val zf = zipFile
+                ?: throw IllegalStateException("读取Cbz文件失败: ${book.bookUrl}")
+            if (book.coverUrl.isNullOrEmpty()) book.coverUrl = BookHelpProviders.get().getCoverPath(book.bookUrl)
+            if (book.name.isBlank()) book.name = book.originName.substringBeforeLast(".")
+            val pages = imageEntries ?: throw IllegalStateException("读取Cbz图片列表失败: ${book.bookUrl}")
+            if (pages.isEmpty()) throw IllegalStateException("CBZ 中没有可读图片: ${book.bookUrl}")
+            if (book.charset.isNullOrEmpty()) book.charset = getZipCharsetName()
 
-        (zf as? RemoteZipWrapper)?.apply {
-            imageEntries
-            preload()
-            book.putVariable(
-                REMOTE_ARCHIVE_META_VARIABLE,
-                "cbz:$eocdOffset,$centralOffset,$fileSize"
-            )
+            (zf as? RemoteZipWrapper)?.apply {
+                preload()
+                book.putVariable(
+                    REMOTE_ARCHIVE_META_VARIABLE,
+                    "cbz:$eocdOffset,$centralOffset,$fileSize"
+                )
+            }
+            book.wordCount = "${pages.size}页"
+            extractCover(zf)
+            // 与目录漫画同机制: 记下约定名封面条目, 正文分页按变量排除 (首图兜底不写, 仍留在正文)
+            conventionalCoverEntry()?.name?.let {
+                book.putVariable(MEDIA_DIR_COVER_VARIABLE, it)
+            }
+            parseComicInfo(zf)
+        } catch (t: Throwable) {
+            close()
+            eFile = null
+            throw t
         }
-        book.wordCount = "${imageEntries?.size ?: 0}页"
-        extractCover(zf)
-        // 与目录漫画同机制: 记下约定名封面条目, 正文分页按变量排除 (首图兜底不写, 仍留在正文)
-        conventionalCoverEntry()?.name?.let {
-            book.putVariable(MEDIA_DIR_COVER_VARIABLE, it)
-        }
-        parseComicInfo(zf)
     }
 
     /**
      * 提取封面: 约定名 (cover/poster/folder) 的图优先, 没有才取首张图片; 解码压缩为 JPEG 写入 [book.coverUrl]。
      *
      * 原实现用 `android.graphics.BitmapFactory.decodeStream` + `Bitmap.compress`,
-     * 下沉后改用 [BitmapProviders] 接口 (app: BitmapFactory; 桌面: Skia; native: 平台解码),
-     * 行为一致, 仅多一层 provider 间接。
+     * 下沉后改用 [BitmapProviders] 接口 (四端统一 SharedBitmapProvider: 栅格采样解码 /
+     * SVG 兜底渲染后转码 JPEG)。
      */
     private fun extractCover(zf: ZipFileWrapper) {
         val coverUrl = book.coverUrl ?: return
@@ -239,15 +248,15 @@ class CbzFile(var book: Book) {
         val coverPath = resolveStoredLocalPath(coverUrl)
         if (FileUtilsCommon.exist(coverPath)) return
         coverEntry()?.let { entry ->
-            runCatching {
-                val input = zf.getInputStream(entry) ?: return@runCatching
-                try {
-                    BitmapProviders.get().decodeStreamAndCompressToJpeg(input, File(coverPath), 90)
-                } finally {
-                    ignoreError { input.close() }
-                }
-            }.onFailure {
-                AppLog.put("提取Cbz封面失败\n${it.message}", it)
+            try {
+                val bitmapProvider = BitmapProviders.get()
+                val input = zf.getInputStream(entry) ?: return@let
+                val written = bitmapProvider.decodeStreamAndCompressToJpeg(input, File(coverPath), 90)
+                if (!written) AppLog.put("提取Cbz封面失败\n封面图片无法转换为 JPEG")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                AppLog.put("提取Cbz封面失败\n${e.message}", e)
             }
         }
     }
@@ -289,7 +298,10 @@ class CbzFile(var book: Book) {
                 ignoreError { input.close() }
             }
             applyComicInfoXml(book, xml)
-        }.onFailure { AppLog.put("解析ComicInfo.xml失败\n${it.message}", it) }
+        }.onFailure {
+            if (it is CancellationException) throw it
+            AppLog.put("解析ComicInfo.xml失败\n${it.message}", it)
+        }
     }
 
     private fun getChapterList(): ArrayList<BookChapter> {
@@ -351,7 +363,7 @@ class CbzFile(var book: Book) {
             .takeIf { it.isNotBlank() } ?: conventionalCoverEntry()?.name
         return getChapters()[chapter.url]
             ?.filter { it.name != coverName }
-            ?.joinToString("") { "<img src=\"${it.name}\"/>" }
+            ?.joinToString("") { "<img src=\"${HtmlFormatter.escapeAttr(it.name)}\"/>" }
             ?.takeIf { it.isNotEmpty() }
     }
 }

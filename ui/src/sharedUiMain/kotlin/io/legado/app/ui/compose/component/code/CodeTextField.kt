@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -82,11 +83,9 @@ import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.input.OffsetMapping
-import androidx.compose.ui.text.input.TransformedText
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
@@ -152,7 +151,7 @@ internal data class SearchInput(
 
 /**
  * 查找高亮状态 (屏幕级共享): 匹配区间由宿主屏幕的查找目标 (find/update) 与文本刷新
- * 绑定 ([CodeEditorSearchHighlightBinding]) 写入, [CodeTextField] 的 VisualTransformation
+ * 绑定 ([CodeEditorSearchHighlightBinding]) 写入, [CodeTextField] 的输出变换
  * 消费并叠加渲染 (对齐原版 CodeView 的 searchHighlightColor 全量黄底): 当前命中改用
  * 长按选择的半透明 accent 底强调。
  * 属性全 State 委托, 标 @Stable: 宿主重组时含本对象的调用点可跳过。
@@ -425,7 +424,7 @@ fun CodeTextField(
         focusSnapshotText = null
     }
     // (token, 行文本) → 候选快照: 输入快照未变 (光标在 token 内移动/焦点翻转/撤销回退) 时
-    // 复用上次 fuzzy 评分结果, 跳过 ~100 词表评分与行内词扫描
+    // 复用上次 fuzzy 评分结果, 跳过词表评分与行内词扫描
     val completionCache = remember { CompletionSnapshotCache() }
     val autoMatches = remember(value.text.toString(), value.selection, isFocused, autoComplete, readOnly) {
         if (!autoComplete || !isFocused || readOnly || !value.selection.collapsed) {
@@ -467,7 +466,7 @@ fun CodeTextField(
         // 时按回车会拿旧下标索引新表 → 越界。按当前表长钳制 (matches 非空由调用点保证)
         val safeIndex = index.coerceIn(0, matches.lastIndex)
         val (newText, newSelection) =
-            applyCompletion(value.text.toString(), value.selection, matches[safeIndex])
+            applyCompletion(value.text.toString(), value.selection, matches[safeIndex].insert)
         autoDismissedText = newText
         autoSelectedIndex = -1
         value.edit {
@@ -953,7 +952,6 @@ fun CodeTextField(
                         innerTextField = fieldContent,
                         enabled = enabled,
                         // 装饰盒仅用于测量/占位, 着色已在 BasicTextField 内生效
-                        visualTransformation = VisualTransformation.None,
                         interactionSource = interactionSource,
                         isError = isError,
                         label = label,
@@ -1149,7 +1147,7 @@ private fun newlineDelta(oldText: String, newText: String): Int {
  */
 @Composable
 private fun AutoCompletePopup(
-    matches: List<String>,
+    matches: List<CodeCompletion>,
     selectedIndex: Int,
     popupAnchor: IntOffset,
     onSelect: (Int) -> Unit,
@@ -1205,15 +1203,16 @@ private fun AutoCompletePopup(
             color = colors.fillet,
             shape = AppTheme.DesignTokens.shapeDefault,
             elevation = 4.dp,
-            modifier = Modifier.width(150.dp),
+            modifier = Modifier.widthIn(min = 150.dp, max = 280.dp),
         ) {
             LazyColumn(Modifier.heightIn(max = 200.dp), state = listState) {
                 itemsIndexed(matches) { index, item ->
                     Text(
-                        item,
+                        item.label,
                         color = colors.primaryText,
                         fontSize = 13.sp,
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(
@@ -1377,9 +1376,7 @@ fun CodeTextField(
 }
 
 /**
- * 语法着色 [VisualTransformation] + 查找高亮叠加。
- *
- * VisualTransformation.filter 是同步 API, 无法 await 后台结果, 因此着色统一走
+ * 着色函数同步执行，无法 await 后台结果，因此着色统一走
  * "先旧后新" (对齐原版 postDelayed(highlightRunnable, 150) 的延迟高亮):
  * 文本变化后先返回按变更偏移近似平移的旧 span (取自全文基线, 覆盖本次显示范围),
  * 后台重算由字段组合的 LaunchedEffect 经缓存 recompute 驱动 (防抖/取消/串行由协程
@@ -1392,8 +1389,8 @@ private fun rememberCodeHighlightTransformation(
     search: CodeSearchHighlightState?,
     renderRange: IntRange,
     layoutReady: Boolean,
-): VisualTransformation {
-    if (cache == null && search == null) return VisualTransformation.None
+): (AnnotatedString) -> AnnotatedString {
+    if (cache == null && search == null) return { it }
     val version = cache?.version ?: 0
     val searchVersion = search?.version
     // 当前命中的强调底色对齐长按选择 (同一半透明 accent): 底色压在语法着色上,
@@ -1405,7 +1402,7 @@ private fun rememberCodeHighlightTransformation(
         var overlayText: String? = null
         var overlaySearchVersion: Int = -1
         var overlayResult: AnnotatedString? = null
-        VisualTransformation { text ->
+        { text ->
             val base = cache?.highlight(text.text, renderRange, layoutReady) ?: text
             val searchOverlay =
                 search?.takeIf { it.keyword.isNotEmpty() && it.ranges.isNotEmpty() }
@@ -1440,7 +1437,7 @@ private fun rememberCodeHighlightTransformation(
                     overlayResult = it
                 }
             }
-            TransformedText(result, OffsetMapping.Identity)
+            result
         }
     }
 }
@@ -1477,7 +1474,7 @@ internal class CodeHighlightCache internal constructor(
     private val computeDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) {
 
-    /** 着色结果落盘后自增, 供 Compose 侧重建 VisualTransformation 触发重绘 */
+    /** 着色结果落盘后自增, 供 Compose 侧触发重绘 */
     var version by mutableIntStateOf(0)
         private set
 
@@ -1690,9 +1687,9 @@ private fun prefixMaxEnd(spans: List<CodeSpan>): IntArray {
 private class CompletionSnapshotCache {
     private var token: String? = null
     private var lineText: String? = null
-    private var result: List<String> = emptyList()
+    private var result: List<CodeCompletion> = emptyList()
 
-    fun get(token: String, lineText: String): List<String> {
+    fun get(token: String, lineText: String): List<CodeCompletion> {
         if (this.token == token && this.lineText == lineText) return result
         this.token = token
         this.lineText = lineText

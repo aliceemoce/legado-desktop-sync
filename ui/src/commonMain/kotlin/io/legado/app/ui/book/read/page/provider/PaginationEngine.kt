@@ -3,6 +3,7 @@ package io.legado.app.ui.book.read.page.provider
 import io.legado.app.data.entities.Book
 import io.legado.app.ui.book.read.page.entities.TextLine
 import io.legado.app.ui.book.read.page.entities.TextPage
+import io.legado.app.ui.book.read.page.entities.TextRuby
 import io.legado.app.ui.book.read.page.entities.column.BaseColumn
 import io.legado.app.ui.book.read.page.entities.column.ImageColumn
 import io.legado.app.ui.book.read.page.entities.column.TextColumn
@@ -93,7 +94,10 @@ object PaginationEngine {
             page.title = config.displayTitle
             page.doublePage = config.doublePage
             page.paddingTop = config.paddingTop
-            page.textBottomJustify = config.textBottomJustify
+            val isCenteredTitleOnlyPage =
+                (config.emptyContent || config.imageStyle?.uppercase() == Book.imgStyleSingle) &&
+                    page.lines.all { it.isTitle }
+            page.textBottomJustify = config.textBottomJustify && !isCenteredTitleOnlyPage
             page.visibleHeight = config.visibleHeight
             page.visibleBottom = config.paddingTop + config.visibleHeight
             page.contentPaintTextHeight = bodyTextHeight
@@ -273,32 +277,33 @@ object PaginationEngine {
 
             if (paragraph.isTitle) {
                 val isLastTitleParagraph = paragraphs.getOrNull(pIdx + 1)?.isTitle != true
-                // 标题垂直居中计算
-                if (config.emptyContent && pages.isEmpty()) {
-                    val textPage = pendingTextPage
-                    if (textPage.lineSize == 0) {
-                        val ty = (config.visibleHeight - paragraph.lineCount * paragraph.textHeight) / 2
-                        durY = if (ty > config.titleTopSpacing) ty else config.titleTopSpacing.toFloat()
+                if (pages.isEmpty() && pendingTextPage.lines.isEmpty()) {
+                    val centerVertically = config.emptyContent ||
+                        config.imageStyle?.uppercase() == Book.imgStyleSingle
+                    if (centerVertically) {
+                        var totalTitleHeight = 0f
+                        var lastLineHeight = 0f
+                        var titleIdx = pIdx
+                        while (titleIdx < paragraphs.size && paragraphs[titleIdx].isTitle) {
+                            val titlePara = paragraphs[titleIdx]
+                            if (!titlePara.isEmpty) {
+                                if (lastLineHeight > 0f) {
+                                    totalTitleHeight += titlePara.textHeight * config.paragraphSpacing / 10f
+                                }
+                                for (line in titlePara.lines) {
+                                    totalTitleHeight += line.textHeight * config.lineSpacingExtra
+                                    lastLineHeight = line.textHeight
+                                }
+                            }
+                            titleIdx++
+                        }
+                        if (lastLineHeight > 0f) {
+                            totalTitleHeight -= (config.lineSpacingExtra - 1f) * lastLineHeight
+                        }
+                        durY = ((config.visibleHeight - totalTitleHeight) / 2f)
+                            .coerceAtLeast(config.titleTopSpacing.toFloat())
                     } else {
-                        var textLayoutHeight = paragraph.lineCount * paragraph.textHeight
-                        val firstLine = textPage.getLine(0)
-                        if (firstLine.lineTop < textLayoutHeight + config.titleTopSpacing) {
-                            textLayoutHeight = firstLine.lineTop - config.titleTopSpacing
-                        }
-                        textPage.lines.forEach {
-                            it.lineTop -= textLayoutHeight
-                            it.lineBase -= textLayoutHeight
-                            it.lineBottom -= textLayoutHeight
-                        }
-                        durY -= textLayoutHeight
-                    }
-                } else if (pages.isEmpty() && pendingTextPage.lines.isEmpty()) {
-                    durY = when (config.imageStyle?.uppercase()) {
-                        Book.imgStyleSingle -> {
-                            val ty = (config.visibleHeight - paragraph.lineCount * paragraph.textHeight) / 2
-                            if (ty > config.titleTopSpacing) ty else config.titleTopSpacing.toFloat()
-                        }
-                        else -> durY + config.titleTopSpacing
+                        durY += config.titleTopSpacing
                     }
                 }
 
@@ -342,8 +347,7 @@ object PaginationEngine {
                 val line = paragraph.lines.first()
                 // 块状图片段落只由 ParagraphLineMetrics.createImage 产出，imageData 必然在
                 val img = checkNotNull(line.imageData) { "图片段落缺 ImgData" }
-                val effectiveStyle = img.style.takeIf { it.isNotBlank() } ?: config.imageStyle
-                val styleUpper = effectiveStyle?.uppercase()
+                val styleUpper = resolveImageLayout(img, config.imageStyle).effectiveStyle?.uppercase()
                 val isSingle = styleUpper == Book.imgStyleSingle
 
                 when (styleUpper) {
@@ -372,6 +376,7 @@ object PaginationEngine {
                         absStartX + startX + line.imageWidth,
                         img.src,
                         img.onclick,
+                        alt = img.alt,
                     ),
                 )
                 if (config.doublePage) textLine.isLeftLine = absStartX < config.viewWidth / 2
@@ -387,19 +392,26 @@ object PaginationEngine {
                 }
             } else {
                 // 正文普通段落
+                val align = paragraph.align
                 for ((lineIdx, line) in paragraph.lines.withIndex()) {
-                    prepareNextPageIfNeed(durY + line.textHeight)
-                    val textLine = TextLine(isTitle = false)
+                    val extraTop = line.extraTop
+                    val extraBottom = line.extraBottom
+                    prepareNextPageIfNeed(durY + extraTop + line.textHeight + extraBottom)
+                    val textLine = TextLine(isTitle = false, extraTop = extraTop, extraBottom = extraBottom)
                     textLine.paragraphNum = line.paragraphNum
 
-                    val indentX = if (line.indentLength > 0 && line.indentWidth > 0f) {
+                    val indentX = if (align == 0 && line.indentLength > 0 && line.indentWidth > 0f) {
                         addIndentChars(textLine, line.indentLength, line.indentWidth)
                     } else 0f
 
-                    val startX = indentX
+                    val startX = when (align) {
+                        1 -> (config.visibleWidth - line.desiredWidth) / 2f
+                        2 -> config.visibleWidth - line.desiredWidth
+                        else -> indentX
+                    }
                     val isLast = lineIdx == paragraph.lines.lastIndex
                     val lineImgList = if (line.images.isNotEmpty()) line.images.toMutableList() else null
-                    if (isLast || !config.textFullJustify) {
+                    if (align != 0 || isLast || !config.textFullJustify) {
                         addCharsToLineNatural(
                             textLine, line.words, startX, line.widths, lineImgList, line.drawOffsets,
                         )
@@ -409,17 +421,40 @@ object PaginationEngine {
                             lineImgList, line.drawOffsets,
                         )
                     }
+                    val indentColumns = if (align == 0 && line.indentLength > 0 && line.indentWidth > 0f) {
+                        line.indentLength
+                    } else 0
+                    if (line.rubies.isNotEmpty()) {
+                        val columns = textLine.columns
+                        val rubies = ArrayList<TextRuby>(line.rubies.size)
+                        for (ruby in line.rubies) {
+                            val first = columns.getOrNull(indentColumns + ruby.startWord) ?: continue
+                            val last = columns.getOrNull(indentColumns + ruby.endWord - 1) ?: continue
+                            rubies.add(TextRuby(first.start, last.end, ruby.annotation))
+                        }
+                        textLine.rubies = rubies
+                    }
+                    if (line.styles.isNotEmpty()) {
+                        val columns = textLine.columns
+                        for (lineStyle in line.styles) {
+                            val from = indentColumns + lineStyle.startWord
+                            val to = minOf(indentColumns + lineStyle.endWord, columns.size)
+                            for (i in from until to) {
+                                (columns[i] as? TextColumn)?.style = lineStyle.style
+                            }
+                        }
+                    }
                     if (config.doublePage) textLine.isLeftLine = absStartX < config.viewWidth / 2
                     textLine.text = line.text
                     textLine.lineTop = config.paddingTop + durY
-                    textLine.lineBottom = textLine.lineTop + line.textHeight
-                    textLine.lineBase = textLine.lineBottom - line.descent
+                    textLine.lineBottom = textLine.lineTop + extraTop + line.textHeight + extraBottom
+                    textLine.lineBase = textLine.lineTop + extraTop + line.textHeight - line.descent
                     textLine.isParagraphEnd = line.isParagraphEnd
                     textLine.chapterPosition = calcChapterPosition(stringBuilder.length)
                     textLine.pagePosition = stringBuilder.length
                     stringBuilder.append(line.text)
                     pendingTextPage.addLine(textLine)
-                    durY += line.textHeight * config.lineSpacingExtra
+                    durY += line.textHeight * config.lineSpacingExtra + extraTop + extraBottom
                     if (pendingTextPage.height < durY) pendingTextPage.height = durY
                 }
                 durY += paragraph.textHeight * config.paragraphSpacing / 10f
@@ -472,7 +507,7 @@ private object DefaultColumnFactory : ColumnFactory {
         if (isImagePlaceholder(char)) {
             val img = imgList?.removeFirstOrNull()
             if (img != null) {
-                return ImageColumn(absStartX + xStart, absStartX + xEnd, img.src, img.onclick)
+                return ImageColumn(absStartX + xStart, absStartX + xEnd, img.src, img.onclick, alt = img.alt)
             }
         }
         return TextColumn(absStartX + xStart, absStartX + xEnd, char, drawOffsetX)

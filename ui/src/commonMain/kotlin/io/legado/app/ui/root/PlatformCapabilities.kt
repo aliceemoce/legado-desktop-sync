@@ -56,6 +56,9 @@ interface PlatformCapabilities {
      */
     fun onBackUnconsumed() {}
 
+    /** 非主页根栈（如 Android 外部打开单页阅读宿主）显式退出当前宿主，默认空实现。 */
+    fun finishCurrentHost() {}
+
     fun openExternalUrl(url: String)
 
     /**
@@ -584,6 +587,14 @@ interface PlatformCapabilities {
      * 桌面 (DesktopSmtc.setAudioFocus = Unit) 同样无申请/归还能力, 拨了等于没拨。
      */
     val audioFocusSupported: Boolean get() = false
+
+    /**
+     * 是否支持选择更新渠道 (其他设置里"更新渠道"条目 gate)。
+     *
+     * 仅 Android/桌面端消费 [PreferKey.updateToVariant] (正式版/beta); iOS/鸿蒙固定检查
+     * multiplatform-test 测试发布, 该选项无意义。
+     */
+    val updateChannelSupported: Boolean get() = false
 
     /**
      * 是否有"预测式返回跟手"能力 (决定其他设置里该开关的显隐)。
