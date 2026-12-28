@@ -316,6 +316,79 @@ interface JsExtensionsCommon {
         )
     }
 
+    //****************** 3DES 旧桥方法 (对齐 Android JsExtensions / JsEncodeUtils) ******************//
+    // 书源 jsLib 仍在用 (如 yuewen 的 QDSign 调 java.tripleDESEncodeBase64Str)；Android 端一直有，
+    // 桌面 KMP 侧漏移植会报 TypeError: not a function。
+
+    /**
+     * 3DES加密并转为Base64
+     *
+     * @param data 被加密的字符串
+     * @param key 密钥
+     * @param mode 模式
+     * @param padding 补码方式
+     * @param iv 加盐
+     * @return 加密后的Base64
+     */
+    @Suppress("FunctionName")
+    fun tripleDESEncodeBase64Str(
+        data: String,
+        key: String,
+        mode: String,
+        padding: String,
+        iv: String
+    ): String {
+        return createSymmetricCrypto("DESede/${mode}/${padding}", key, iv).encryptBase64(data)
+    }
+
+    /**
+     * 3DES加密并转为Base64，算法参数经过Base64加密（key 为 Base64）
+     */
+    @Suppress("FunctionName")
+    fun tripleDESEncodeArgsBase64Str(
+        data: String,
+        key: String,
+        mode: String,
+        padding: String,
+        iv: String
+    ): String {
+        val keyBytes = base64DecodeToByteArray(key) ?: ByteArray(0)
+        return createSymmetricCrypto(
+            "DESede/${mode}/${padding}", keyBytes, iv.encodeToByteArray()
+        ).encryptBase64(data)
+    }
+
+    /**
+     * 3DES解密
+     */
+    @Suppress("FunctionName")
+    fun tripleDESDecodeStr(
+        data: String,
+        key: String,
+        mode: String,
+        padding: String,
+        iv: String
+    ): String {
+        return createSymmetricCrypto("DESede/${mode}/${padding}", key, iv).decrypt(data).decodeToString()
+    }
+
+    /**
+     * 3DES解密，算法参数经过Base64加密（key 为 Base64）
+     */
+    @Suppress("FunctionName")
+    fun tripleDESDecodeArgsBase64Str(
+        data: String,
+        key: String,
+        mode: String,
+        padding: String,
+        iv: String
+    ): String {
+        val keyBytes = base64DecodeToByteArray(key) ?: ByteArray(0)
+        return createSymmetricCrypto(
+            "DESede/${mode}/${padding}", keyBytes, iv.encodeToByteArray()
+        ).decrypt(data).decodeToString()
+    }
+
     /* keys都为null时使用随机密钥 */
     fun createAsymmetricCrypto(
         transformation: String
