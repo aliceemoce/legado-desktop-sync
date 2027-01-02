@@ -21,12 +21,22 @@ object BookSourceSyncRules {
     /** 同作者时的同实现判定阈值（Jaccard）。 */
     const val SAME_AUTHOR_THRESHOLD = 0.70
 
-    /** 站点键：切掉 `##变量` 尾巴、去协议、去尾斜杠、转小写。 */
+    /**
+     * 站点键：切掉 `##变量` 尾巴后取 URL 的 host（去掉协议/userinfo/端口/路径，转小写，去 `www.`）。
+     *
+     * 必须只到 host 粒度：同站不同入口（`/`、`/api`、`/search.html`、`/index.php`）要落在同一组里，
+     * 否则「同站点不同实现必须并存」永远判不到，等于退回按网址去重（用户已明确否决的口径）。
+     */
     fun siteKey(raw: String): String {
-        var key = raw.substringBefore("##").trim().lowercase()
-        key = key.removePrefix("https://")
-        key = key.removePrefix("http://")
-        return key.trimEnd('/')
+        var key = raw.substringBefore("##").trim()
+        val schemeEnd = key.indexOf("://")
+        if (schemeEnd >= 0) key = key.substring(schemeEnd + 3)
+        key = key.substringBefore('/')
+        key = key.substringBefore('?')
+        key = key.substringBefore('#')
+        key = key.substringAfterLast('@')
+        key = key.substringBefore(':')
+        return key.trim().lowercase().removePrefix("www.")
     }
 
     /** 参与"是不是同一实现"判定的规则字段（与刷新脚本一致）。 */

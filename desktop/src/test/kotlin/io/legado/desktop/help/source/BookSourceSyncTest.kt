@@ -103,10 +103,16 @@ class BookSourceSyncTest {
         GSON.encodeToString(ListSerializer(BookSource.serializer()), sources)
 
     @Test
-    fun siteKeyIgnoresSchemeSlashAndVariableSuffix() {
-        assertEquals("s.com/a", BookSourceSyncRules.siteKey("HTTPS://S.com/a/"))
-        assertEquals("s.com/a", BookSourceSyncRules.siteKey("http://s.com/a##变量"))
+    fun siteKeyIsHostLevelSoDifferentEntrancesShareOneGroup() {
+        assertEquals("s.com", BookSourceSyncRules.siteKey("HTTPS://S.com/a/"))
+        assertEquals("s.com", BookSourceSyncRules.siteKey("http://s.com/a##变量"))
         assertEquals("s.com", BookSourceSyncRules.siteKey("s.com/"))
+        // 同站不同入口必须同组，否则「同站不同实现并存」判不到
+        assertEquals("s.com", BookSourceSyncRules.siteKey("https://s.com/api/v1"))
+        assertEquals("s.com", BookSourceSyncRules.siteKey("https://www.s.com/index.php"))
+        assertEquals("s.com", BookSourceSyncRules.siteKey("https://user:pw@s.com:8443/search.html?q=1"))
+        // 子域不合并：移动版/镜像域名常是另一套模板
+        assertTrue(BookSourceSyncRules.siteKey("https://m.s.com/a") != BookSourceSyncRules.siteKey("https://s.com/a"))
     }
 
     @Test
