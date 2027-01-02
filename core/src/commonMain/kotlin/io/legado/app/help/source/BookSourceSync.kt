@@ -202,7 +202,7 @@ suspend fun syncBookSources(
         for ((candidateUrl, candidates) in upstreamByUrl) {
             var picked = candidates.first()
             for (index in 1 until candidates.size) {
-                if (BookSourceSyncRules.isBetterCandidate(candidates[index], picked)) {
+                if (BookSourceSyncRules.pickBetter(candidates[index], picked)) {
                     picked = candidates[index]
                 }
             }

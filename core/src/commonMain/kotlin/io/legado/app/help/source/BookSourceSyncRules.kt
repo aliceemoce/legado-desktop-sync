@@ -152,6 +152,27 @@ object BookSourceSyncRules {
     }
 
     /**
+     * 同一个 bookSourceUrl 的上游多版本之间选一条写库（组内择优，不是"替换本地"判定）。
+     *
+     * 不能复用 [isBetterCandidate]：那个函数在完整度与时间都相同时仍返回"更值得用"（靠指纹不同兜底），
+     * 用它做择优是非传递的——组里最后一条会无条件胜出，等于把更完整的版本丢掉。
+     * 这里用严格全序：完整度 → 规则文本长度 → 更新时间，三者都相同则保留先出现的（确定性）。
+     */
+    fun pickBetter(candidate: BookSource, current: BookSource): Boolean {
+        val candidateScore = richness(candidate)
+        val currentScore = richness(current)
+        if (candidateScore != currentScore) return candidateScore > currentScore
+        // richness 里规则长度只按 /20 折算（长规则下几乎恒定），平局时用原始长度破局
+        val candidateLength = ruleText(candidate).length
+        val currentLength = ruleText(current).length
+        if (candidateLength != currentLength) return candidateLength > currentLength
+        if (candidate.lastUpdateTime != current.lastUpdateTime) {
+            return candidate.lastUpdateTime > current.lastUpdateTime
+        }
+        return false
+    }
+
+    /**
      * 判定上游条目是否为本地条目的"同一实现"。
      * 指纹相同直接命中；否则按相似度，有同作者时用放宽阈值。
      */
