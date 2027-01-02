@@ -1,0 +1,64 @@
+name: Desktop Source Sync Test
+
+# 只为「书源自动增加/替换」这一块跑单测：桌面端 test 源集在 test.yml 的三端打包链里不执行，
+# 而本功能的判定（并存/替换/择优/恢复/干跑）必须由 CI 编译+跑测试来证明，本机不编译。
+on:
+  push:
+    paths:
+      - 'core/src/commonMain/kotlin/io/legado/app/help/source/**'
+      - 'core/src/commonMain/kotlin/io/legado/app/api/controller/BookSourceSyncController.kt'
+      - 'core/src/commonMain/kotlin/io/legado/app/web/api/WebApi.kt'
+      - 'desktop/src/main/kotlin/io/legado/desktop/help/source/**'
+      - 'desktop/src/main/kotlin/io/legado/desktop/DesktopCore.kt'
+      - 'desktop/src/main/kotlin/io/legado/desktop/ServerMode.kt'
+      - 'desktop/src/test/kotlin/io/legado/desktop/help/source/**'
+      - '.github/workflows/desktop-source-sync-test.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      GRADLE_ARGS: --build-cache --parallel --daemon --warning-mode all
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: 21
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v5
+      - name: Gradle build-cache
+        uses: actions/cache@v5
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: gradle-buildcache-${{ runner.os }}-${{ github.ref_name }}-${{ github.run_id }}-${{ github.job }}
+          restore-keys: |
+            gradle-buildcache-${{ runner.os }}-${{ github.ref_name }}-
+            gradle-buildcache-${{ runner.os }}-
+      - name: Run BookSourceSyncTest
+        run: ./gradlew :desktop:test --tests "io.legado.desktop.help.source.BookSourceSyncTest" -PappVersion=3.27.0001 $GRADLE_ARGS
+      - name: Upload test report
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: desktop-source-sync-test-report
+          path: |
+            desktop/build/reports/tests/test/
+            desktop/build/test-results/test/
+          if-no-files-found: warn
+          retention-days: 14
