@@ -51,7 +51,9 @@ jobs:
             gradle-buildcache-${{ runner.os }}-${{ github.ref_name }}-
             gradle-buildcache-${{ runner.os }}-
       - name: Run BookSourceSyncTest
-        run: ./gradlew :desktop:test --tests "io.legado.desktop.help.source.BookSourceSyncTest" -PappVersion=3.27.0001 $GRADLE_ARGS
+        # appVersion 必须是 "3.YY.MMDD[HH[MM]]"（desktop/build.gradle.kts 的 msiSafeVersion
+        # 按 LocalDate 解析第三段），写错月/日会让配置期直接抛 MonthOfYear 非法而挂掉整仓任务图。
+        run: ./gradlew :desktop:test --tests "io.legado.desktop.help.source.BookSourceSyncTest" -PappVersion=3.27.0102 $GRADLE_ARGS
       - name: Upload test report
         if: always()
         uses: actions/upload-artifact@v6
