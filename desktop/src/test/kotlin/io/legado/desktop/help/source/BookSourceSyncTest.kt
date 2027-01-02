@@ -317,6 +317,39 @@ class BookSourceSyncTest {
         assertEquals(1, store.size)
     }
 
+    @Test
+    fun sameUrlMultipleUpstreamVersionsAddOnlyOneRow() = runBlocking {
+        // 上游同一地址带不同规则（实测 44480 条 = 18566 个 (URL,规则) 组合），
+        // 主键是 bookSourceUrl，写库只能落一条：其余必须计 skippedDuplicate，不能虚增 added。
+        val store = MemStore()
+        val v1 = source("https://a.com", "A-v1", rule = longRule("f"))
+        val v2 = source("https://a.com", "A-v2", rule = longRule("f") + "|extra")
+        val v3 = source("https://a.com", "A-v3", rule = longRule("g"))
+        val report = syncBookSources(options(), store, 1000L) { json(listOf(v1, v2, v3)) }
+
+        assertEquals(1, report.added)
+        assertEquals(2, report.skippedDuplicate)
+        assertEquals(1, store.size)
+        // 留下了最完整的那版（v2 比 v1 多一段规则）
+        assertEquals("A-v2", store.byUrl("https://a.com")!!.bookSourceName)
+    }
+
+    @Test
+    fun sameUrlKeepsLocalWhenAnyUpstreamVersionMatchesIt() = runBlocking {
+        // 组内有一条和本地规则一模一样，就说明库里已是最新版之一；此时不能因为另一条候选
+        // 更"完整"就把用户当前能用的那条换掉。
+        val local = source("https://a.com", "本地", rule = longRule("f"), enabled = true)
+        val store = MemStore(listOf(local))
+        val sameAsLocal = source("https://a.com", "上游同规则", rule = longRule("f"))
+        val richer = source("https://a.com", "上游更完整", rule = longRule("f") + "|extra")
+        val report = syncBookSources(options(), store, 1000L) { json(listOf(sameAsLocal, richer)) }
+
+        assertEquals(0, report.replaced)
+        assertEquals(1, report.skippedSameRule)
+        assertEquals("本地", store.byUrl("https://a.com")!!.bookSourceName)
+        assertTrue(store.byUrl("https://a.com")!!.enabled)
+    }
+
     private companion object {
         const val COLLECTION_URL = "https://collection.test/1.json"
     }

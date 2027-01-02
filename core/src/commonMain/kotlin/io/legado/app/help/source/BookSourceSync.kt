@@ -53,6 +53,8 @@ data class SourceSyncReport(
     val keptDifferentImpl: Int = 0,
     val skippedWorse: Int = 0,
     val skippedSameRule: Int = 0,
+    /** 同一 bookSourceUrl 的上游重复版本（同主键只留最优，其余计在这里）。 */
+    val skippedDuplicate: Int = 0,
     val dryRun: Boolean = false,
     val durationMs: Long = 0,
     val backupPath: String? = null,
@@ -156,6 +158,7 @@ suspend fun syncBookSources(
     var keptDifferent = 0
     var skippedWorse = 0
     var skippedSame = 0
+    var skippedDuplicates = 0
     var upstreamDistinct = 0
 
     fun record(action: String, upstreamSource: BookSource, local: BookSource?, percent: Int) {
@@ -188,9 +191,26 @@ suspend fun syncBookSources(
         val localShingles = locals.map { BookSourceSyncRules.shingles(BookSourceSyncRules.ruleText(it)) }
         val localFingerprints = locals.map { BookSourceSyncRules.fingerprint(it) }
 
-        for (upstreamSource in upstreamGroup) {
+        // 同一 bookSourceUrl 的上游多版本先收拢，只让"最优"那条参与判定：
+        // 库主键就是 bookSourceUrl，同 URL 多条候选写库只会互相覆盖，added 还会虚高
+        // （实测 44480 条上游 = 18566 个 (URL,规则) 组合，同 URL 平均 2.4 个版本）。
+        val upstreamByUrl = LinkedHashMap<String, MutableList<BookSource>>()
+        for (candidate in upstreamGroup) {
+            upstreamByUrl.getOrPut(candidate.bookSourceUrl) { ArrayList(2) }.add(candidate)
+        }
+
+        for ((candidateUrl, candidates) in upstreamByUrl) {
+            var picked = candidates.first()
+            for (index in 1 until candidates.size) {
+                if (BookSourceSyncRules.isBetterCandidate(candidates[index], picked)) {
+                    picked = candidates[index]
+                }
+            }
+            if (candidates.size > 1) skippedDuplicates += candidates.size - 1
+            val upstreamSource = picked
+
             // 1) 同地址优先（同地址不同实现不能新增，主键会冲突）
-            val sameUrlLocal = localByUrl[upstreamSource.bookSourceUrl]
+            val sameUrlLocal = localByUrl[candidateUrl]
             val upstreamText = BookSourceSyncRules.ruleText(upstreamSource)
             var upstreamShingles: Set<String>? = null
 
@@ -203,8 +223,10 @@ suspend fun syncBookSources(
 
             if (sameUrlLocal != null) {
                 val sameUrlIndex = locals.indexOfFirst { it.bookSourceUrl == sameUrlLocal.bookSourceUrl }
-                val upstreamFingerprint = BookSourceSyncRules.fingerprint(upstreamSource)
-                if (sameUrlIndex >= 0 && localFingerprints[sameUrlIndex] == upstreamFingerprint) {
+                val localFingerprint = localFingerprints.getOrNull(sameUrlIndex)
+                // 组内只要有一条与本地规则完全一致，就说明"库里这条已经是最新版之一"，不动它
+                // （否则会因为挑了另一条更完整的候选，把用户当前能用的那条换掉）。
+                if (localFingerprint != null && candidates.any { BookSourceSyncRules.fingerprint(it) == localFingerprint }) {
                     skippedSame++
                     record(ACTION_SKIPPED_SAME, upstreamSource, sameUrlLocal, 100)
                     continue
@@ -334,6 +356,7 @@ suspend fun syncBookSources(
         keptDifferentImpl = keptDifferent,
         skippedWorse = skippedWorse,
         skippedSameRule = skippedSame,
+        skippedDuplicate = skippedDuplicates,
         dryRun = options.dryRun,
         durationMs = durationMs,
         details = details,
