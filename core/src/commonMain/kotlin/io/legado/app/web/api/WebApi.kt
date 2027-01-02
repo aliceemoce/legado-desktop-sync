@@ -4,6 +4,7 @@ import io.legado.app.api.ReturnData
 import io.legado.app.api.controller.BackupController
 import io.legado.app.api.controller.BookController
 import io.legado.app.api.controller.BookSourceController
+import io.legado.app.api.controller.BookSourceSyncController
 import io.legado.app.api.controller.ReplaceRuleController
 import io.legado.app.utils.toInputStream
 
@@ -51,6 +52,7 @@ object WebApi {
             "/saveBookSource" -> BookSourceController.saveSource(postData)
             "/saveBookSources" -> BookSourceController.saveSources(postData)
             "/deleteBookSources" -> BookSourceController.deleteSources(postData)
+            "/syncBookSources" -> BookSourceSyncController.syncPost(postData)
             "/saveBook" -> BookController.saveBook(postData)
             "/deleteBook" -> BookController.deleteBook(postData)
             "/saveBookProgress" -> BookController.saveBookProgress(postData)
@@ -70,6 +72,7 @@ object WebApi {
             "/getBookSource" -> BookSourceController.getSource(parameters)
             "/getBookSources" -> BookSourceController.sources()
             "/getBookSourcesPart" -> BookSourceController.sourcesPart()
+            "/syncBookSources" -> BookSourceSyncController.sync(parameters)
             "/getExploreKinds" -> BookSourceController.exploreKinds(parameters)
             "/getExploreBooks" -> BookSourceController.exploreBooks(parameters)
             "/searchBook" -> BookSourceController.searchBooks(parameters)

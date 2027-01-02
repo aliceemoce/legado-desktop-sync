@@ -13,6 +13,7 @@ import io.legado.desktop.cli.resolveExplicitDataDir
 import io.legado.desktop.help.DataRootLock
 import io.legado.desktop.help.DesktopCrashHandler
 import io.legado.desktop.help.DesktopCrashLogDirs
+import io.legado.desktop.help.source.BookSourceSyncAutoRunner
 import io.legado.desktop.ui.DesktopWindowHandle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
@@ -77,6 +78,8 @@ fun runServerMode(args: Array<String>) {
         exitProcess(1)
     }
     println("legado server ready: ${result.addresses.joinToString(", ")}")
+    // 书源自动增加/替换: 命令行模式没有 GUI 启动链, 单独在此起同一份调度器
+    BookSourceSyncAutoRunner.start()
     Runtime.getRuntime().addShutdownHook(
         Thread({
             ignoreError { WebServerManager.stop() }

@@ -69,6 +69,7 @@ import io.legado.desktop.help.compat.DesktopCompatPackPlatform
 import io.legado.desktop.help.changesource.registerDesktopChangeBookSourcePlatform
 import io.legado.desktop.help.config.registerDesktopPasswordProvider
 import io.legado.desktop.help.initDesktopDefaultData
+import io.legado.desktop.help.source.BookSourceSyncAutoRunner
 import io.legado.desktop.help.log.registerDesktopAppLogHost
 import io.legado.desktop.help.registerDesktopAndroidId
 import io.legado.desktop.help.registerDesktopAppUpdate
@@ -500,6 +501,9 @@ object DesktopCore {
             Coroutine.async {
                 StartupMaintenanceShared.syncBookProgressOnStartup()
             }
+            // 17. 书源自动增加/替换: 首轮延迟默认 3 分钟, 之后按配置间隔循环
+            //     (与 Web 接口 /syncBookSources 共用同一执行入口, 详见 BookSourceSyncAutoRunner)
+            BookSourceSyncAutoRunner.start()
         }
     }
 
